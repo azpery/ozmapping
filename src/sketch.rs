@@ -876,6 +876,12 @@ fn serve(stream: TcpStream, shared: &Shared, tx: &Sender<Ev>, client: u32) -> Re
             stream,
             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
         )?;
+        // Caméra de l'app iPad : chaque message est une image JPEG (mapping par caméra).
+        if path.split('?').next() == Some("/camera") {
+            stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+            let ws = WebSocket::from_partially_read(stream, rest, Role::Server, None);
+            return camera_feed(ws, shared);
+        }
         stream.set_read_timeout(Some(Duration::from_millis(10)))?;
         let ws = WebSocket::from_partially_read(stream, rest, Role::Server, None);
         shared.clients.fetch_add(1, Ordering::Relaxed);
@@ -1092,6 +1098,26 @@ fn thumbnail(shared: &Shared, path: &std::path::Path) -> Option<Arc<Vec<u8>>> {
 }
 
 /// Échanges avec une page : ses traits arrivent, l'aperçu repart.
+/// Images de la caméra de l'iPad, jusqu'à la fermeture de la connexion.
+fn camera_feed(mut ws: WebSocket<crate::tls::Conn>, shared: &Shared) -> Result<()> {
+    (shared.repaint)();
+    while !shared.stop.load(Ordering::Relaxed) {
+        match ws.read() {
+            Ok(Message::Binary(jpeg)) => {
+                if crate::camera::push_remote_jpeg(&jpeg).is_ok() {
+                    (shared.repaint)();
+                }
+            }
+            Ok(Message::Close(_)) => break,
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e))
+                if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
 fn talk(mut ws: WebSocket<crate::tls::Conn>, shared: &Shared, tx: &Sender<Ev>, client: u32) -> Result<()> {
     let (out_tx, out_rx) = mpsc::channel::<Message>();
     let _ = tx.send(Ev::Join { client, tx: out_tx });
@@ -2458,6 +2484,28 @@ mod tests {
                 break;
             }
             assert!(t0.elapsed() < Duration::from_secs(3));
+        }
+    }
+
+    #[test]
+    fn ipad_camera_frames_arrive() {
+        let sketch = Sketch::start(|| {}).unwrap();
+        let port = sketch.port();
+        let (mut ws, _) = tungstenite::client::connect(format!("ws://127.0.0.1:{port}/camera")).unwrap();
+        // Image reconnaissable : 320 × 240, vert.
+        let img = image::RgbImage::from_pixel(320, 240, image::Rgb([20, 220, 40]));
+        let mut jpeg = Vec::new();
+        image::DynamicImage::ImageRgb8(img).write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg).unwrap();
+        ws.send(Message::binary(jpeg)).unwrap();
+        let t0 = Instant::now();
+        loop {
+            let (_, slot) = crate::camera::remote_source();
+            let ok = slot.lock().unwrap().as_ref().is_some_and(|f| (f.width, f.height) == (320, 240) && f.data[1] > 180 && f.data[0] < 80);
+            if ok {
+                break;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(3), "l'image de la caméra n'est pas arrivée");
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }

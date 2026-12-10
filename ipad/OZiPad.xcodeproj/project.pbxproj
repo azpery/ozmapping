@@ -18,6 +18,7 @@
 		A3091D24353678564589050D /* ConnectView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 88E4AB90F57AD190158823E4 /* ConnectView.swift */; };
 		AFE641A86E53562F3DB491D2 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 7CA79138BA6EEF51DD55A4E2 /* Assets.xcassets */; };
 		C0E5862A70861DF2D205C2EA /* Panels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50788D9BA1D83A0169F83069 /* Panels.swift */; };
+		D889BAE17A88AE7C75319F68 /* Camera.swift in Sources */ = {isa = PBXBuildFile; fileRef = 98F6062069A3880F1ECE3AD1 /* Camera.swift */; };
 		E8394FBFC09A2EC21F2F1D64 /* Link.swift in Sources */ = {isa = PBXBuildFile; fileRef = EEC743C688A55136B150000C /* Link.swift */; };
 		F03FC56A0783EE340CDEA9DE /* LivePanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 191550C8028903E40BBFFBCC /* LivePanel.swift */; };
 /* End PBXBuildFile section */
@@ -31,6 +32,7 @@
 		88E4AB90F57AD190158823E4 /* ConnectView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectView.swift; sourceTree = "<group>"; };
 		91E7B83B7FE123EEF6FDD4D7 /* OZiPad.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = OZiPad.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		9839D16014C91A688F5FA2AA /* Sensors.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sensors.swift; sourceTree = "<group>"; };
+		98F6062069A3880F1ECE3AD1 /* Camera.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Camera.swift; sourceTree = "<group>"; };
 		A7BDDE1E37D268DCA09D20EE /* Canvas.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Canvas.swift; sourceTree = "<group>"; };
 		A859B549A9109F3C9D73C4D4 /* MainView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainView.swift; sourceTree = "<group>"; };
 		CC875A0B4CE300C06A55ECD8 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
@@ -45,6 +47,7 @@
 			isa = PBXGroup;
 			children = (
 				7CA79138BA6EEF51DD55A4E2 /* Assets.xcassets */,
+				98F6062069A3880F1ECE3AD1 /* Camera.swift */,
 				A7BDDE1E37D268DCA09D20EE /* Canvas.swift */,
 				88E4AB90F57AD190158823E4 /* ConnectView.swift */,
 				5777E94E38CE901113048342 /* CutEditor.swift */,
@@ -149,6 +152,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				D889BAE17A88AE7C75319F68 /* Camera.swift in Sources */,
 				651D0366B1595D64B534EA12 /* Canvas.swift in Sources */,
 				A3091D24353678564589050D /* ConnectView.swift in Sources */,
 				075D47EBA82D8C2FA57F059E /* CutEditor.swift in Sources */,

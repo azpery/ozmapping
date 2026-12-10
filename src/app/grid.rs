@@ -50,6 +50,7 @@ impl OzApp {
             reverse: player.map(VideoPlayer::is_reverse),
             paused: player.map(VideoPlayer::is_paused),
             drawing: Some(cfg.sketch),
+            camera: Some(cfg.camera),
         }
     }
 
@@ -99,7 +100,7 @@ impl OzApp {
             Some(path) if self.layers[i].active().is_some_and(|p| p.path == *path) => {}
             Some(path) => {
                 // Retour sur une case déjà jouée : la vidéo reprend là où on l'avait laissée.
-                let mut opts = video::PlayOptions::new(self.project.looping, video::OUTPUT_MAX);
+                let mut opts = video::PlayOptions::new(self.project.looping, video::output_max());
                 opts.start = self.layers[i].cell_pos.get(&k).copied().unwrap_or(0.0);
                 opts.speed = cell.speed.unwrap_or(opts.speed);
                 opts.reverse = cell.reverse.unwrap_or(opts.reverse);
@@ -140,6 +141,7 @@ impl OzApp {
         cfg.generator = cell.generator;
         // Case du dessin de l'iPad : le calque le montre ; toute autre case le retire.
         cfg.sketch = cell.drawing.unwrap_or(false);
+        cfg.camera = cell.camera.unwrap_or(false);
         cfg.auto = cell.auto;
         cfg.fit = cell.fit;
         cfg.opacity = cell.opacity;
@@ -207,6 +209,7 @@ impl OzApp {
         let auto_name = |c: &Cell| match &c.clip {
             Some(p) => stem(p),
             None if c.drawing == Some(true) => DRAWING_NAME.to_owned(),
+            None if c.camera == Some(true) => "Caméra".to_owned(),
             None => c.generator.pattern.label().to_owned(),
         };
         let fit = self.project.layers[i].fit;
@@ -223,17 +226,20 @@ impl OzApp {
                 // Une vidéo remplace le visuel généré (ou le dessin).
                 cell.generator.pattern = Pattern::Off;
                 cell.drawing = Some(false);
+                cell.camera = Some(false);
             }
             MediaDrag::Pattern(p) => {
                 cell.clip = None;
                 cell.generator.pattern = *p;
                 cell.generator.mix = 1.0;
                 cell.drawing = Some(false);
+                cell.camera = Some(false);
             }
             MediaDrag::Drawing => {
                 cell.clip = None;
                 cell.generator.pattern = Pattern::Off;
                 cell.drawing = Some(true);
+                cell.camera = Some(false);
             }
         }
         if !renamed {
@@ -310,6 +316,8 @@ pub(super) enum CellAction {
     AddColumn,
     /// Média glissé depuis la liste sur la case (calque, colonne).
     Drop(usize, usize, MediaDrag),
+    /// Média glissé sur la ligne d'un calque : il y est envoyé tout de suite.
+    Launch(usize, MediaDrag),
 }
 
 /// Média en cours de glisser-déposer depuis la liste des médias : un fichier ou un visuel généré.
@@ -342,7 +350,11 @@ pub(super) fn paint_drawing_swatch(painter: &egui::Painter, rect: Rect) {
 /// Vignette d'un visuel généré : dégradé de sa palette, décalé selon le motif (pour les distinguer).
 pub(super) fn paint_pattern_swatch(painter: &egui::Painter, rect: Rect, pattern: Pattern, palette: Palette) {
     const STRIPS: usize = 24;
-    let shift = pattern as usize as f32 * 0.137;
+    // Chaque shader a ses couleurs (ils partagent le même numéro de motif).
+    let shift = match pattern {
+        Pattern::Isf(id) => (id % 997) as f32 * 0.137,
+        p => p.index() as f32 * 0.137,
+    };
     let w = rect.width() / STRIPS as f32;
     for s in 0..STRIPS {
         let t = s as f32 / STRIPS as f32;
@@ -350,6 +362,37 @@ pub(super) fn paint_pattern_swatch(painter: &egui::Painter, rect: Rect, pattern:
         let strip = Rect::from_min_size(egui::pos2(rect.min.x + s as f32 * w, rect.min.y), Vec2::new(w + 0.5, rect.height()));
         painter.rect_filled(strip, 0.0, Color32::from_rgb((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8));
     }
+}
+
+/// Vignette d'un visuel généré dans une liste : couleurs, nom, calques qui l'affichent.
+/// Cliquable et à glisser.
+pub(super) fn pattern_tile(ui: &mut egui::Ui, size: Vec2, p: Pattern, palette: Palette, on_layers: &[String]) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    let painter = ui.painter();
+    paint_pattern_swatch(painter, rect, p, palette);
+    if p.isf().is_some() {
+        // Les shaders se reconnaissent à leur pastille.
+        let c = rect.left_top() + Vec2::splat(9.0);
+        painter.circle_filled(c, 8.0, Color32::from_black_alpha(170));
+        painter.text(c, egui::Align2::CENTER_CENTER, ic::ATOM, egui::FontId::proportional(11.0), TEXT);
+    }
+    let band = Rect::from_min_max(egui::pos2(rect.min.x, rect.max.y - 14.0), rect.max);
+    painter.rect_filled(band, 0.0, Color32::from_black_alpha(170));
+    let short: String = if p.label().chars().count() > 12 { p.label().chars().take(11).chain(['…']).collect() } else { p.label().to_owned() };
+    painter.text(band.left_center() + Vec2::new(3.0, 0.0), egui::Align2::LEFT_CENTER, short, egui::FontId::proportional(10.0), TEXT);
+    let stroke = if !on_layers.is_empty() {
+        Stroke::new(2.0, ACCENT)
+    } else if resp.hovered() {
+        Stroke::new(1.0, TEXT)
+    } else {
+        Stroke::new(1.0, theme::BORDER)
+    };
+    painter.rect_stroke(rect, 4.0, stroke, egui::StrokeKind::Inside);
+    let mut hover = format!("{}\n{}\nClic : envoyer sur le calque · glisser vers un calque ou une case · clic droit : favori", p.label(), p.description());
+    if !on_layers.is_empty() {
+        hover.push_str(&format!("\nSur : {}", on_layers.join(" ")));
+    }
+    resp.on_hover_text(hover)
 }
 
 /// Case du tableau : miniature du média, nom en bas ; « + » si vide.

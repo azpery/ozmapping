@@ -45,6 +45,7 @@ Le script produit `dist/OZ Mapping.app` (avec son icône) et `dist/OZ-Mapping-<v
 - [Visuels générés](#visuels-générés)
 - [Mix auto](#mix-auto)
 - [Forme : surface, déformation, masque](#forme--surface-déformation-masque)
+- [Mapping par caméra](#mapping-par-caméra)
 - [Rythme](#rythme)
 - [Scène 3D](#scène-3d)
 - [LEDs WLED](#leds-wled)
@@ -61,7 +62,7 @@ Le script produit `dist/OZ Mapping.app` (avec son icône) et `dist/OZ-Mapping-<v
 - **À gauche** : les médias, les visuels générés et un moniteur d'aperçu.
 - **Au centre** : l'aperçu de la sortie, la scène 3D, ou les deux (boutons « Sortie + 3D », « Scène 3D », « Sortie » au-dessus ; « Sortie + 3D » d'office dès que la scène contient quelque chose). La scène 3D est visible depuis tous les onglets.
 - **En bas** : les calques, le tableau de presets et le panneau Lecture.
-- **À droite** : les réglages. Les onglets latéraux choisissent une famille (Effets, Visuels, Photo, Forme, Mix, Rythme, LEDs, DMX, Laser, MIDI), des onglets horizontaux en choisissent la section.
+- **À droite** : les réglages. Les onglets latéraux choisissent une famille (Effets, Visuels, Dessin, Caméra, Photo, Forme, Mix, Rythme, LEDs, DMX, Laser, MIDI), des onglets horizontaux en choisissent la section.
 - **En haut** : projet, sortie et son écran, tap tempo, plein écran, enregistrement, blackout, écran blanc, sans effets, mire, édition de la forme, luminosité générale, jauge CPU.
 
 Si l'effet choisi ne se voit pas (calque masqué, vide, à opacité 0 ou recouvert par un calque opaque), un bandeau propose de l'appliquer sur un calque visible.
@@ -122,6 +123,18 @@ Onglet Visuels. 34 visuels calculés en direct, sans vidéo, avec 8 palettes, vi
 - **Sur la forme du masque** : animations qui épousent le contour du masque : néon, lueur, comètes, pointillés, lignes concentriques, échos, onde, respiration, avec des presets tout prêts.
 - **Destruction** : la forme du masque se casse et laisse voir les calques du dessous (mur de briques, verre brisé, braises, poussière, tuiles). Avancement manuel, boucle automatique ou bouton « Casser ! ».
 
+### Netteté
+
+Les visuels sont calculés à la définition réelle de leur surface sur la sortie (une surface plein écran sur un vidéoprojecteur 4K est calculée en 4K), les images agrandies passent par un filtre bicubique et les images réduites par leurs niveaux de détail (pas de scintillement). **Visuels › Réglages › Qualité d'image** choisit la part de cette définition : Automatique (pleine définition tant que l'image reste fluide, réduite toute seule sinon), Rapide, Équilibrée, Nette, Lissée (calculé ×1,5 puis réduit). Ce réglage appartient à la machine, pas au projet.
+
+### Shaders ISF de la communauté
+
+**Visuels › ISF** lit les shaders au format [ISF](https://isf.video) (Interactive Shader Format), celui de VDMX, MadMapper ou Millumin : visuels et filtres (un filtre transforme la vidéo du calque). Leurs réglages (curseurs, couleurs, cases, listes, points) apparaissent dans l'onglet, les tampons persistants et les passes multiples sont gérés, les réglages « event » se déclenchent sur les temps et les entrées audio suivent l'onglet Rythme.
+
+- **Installés** : les fichiers `.fs` du dossier ISF de l'app (bouton dossier, ou **Importer…**) et des dossiers ISF du système (`~/Library/Graphics/ISF` sur macOS). Un fichier modifié est relu aussitôt : on peut écrire un shader pendant qu'il tourne.
+- **Bibliothèques en ligne** : un navigateur de dépôts GitHub de shaders open source ([Vidvox/ISF-Files](https://github.com/Vidvox/ISF-Files), [bareimage/ISF](https://github.com/bareimage/ISF), ou n'importe quel dépôt ajouté par son adresse). Un clic installe un shader et le met sur le calque ; **Tout installer** prend le dépôt entier. La licence déclarée par le dépôt est affichée ; rien n'est téléchargé sans demande.
+- `OZ_ISF_CHECK=1` au lancement compile tous les shaders installés et affiche ceux que la carte graphique refuse.
+
 ## Mix auto
 
 Onglet Mix : cochez plusieurs vidéos (dans l'onglet ou avec l'icône de bobine sur chaque média), puis activez MIX AUTO. Le calque enchaîne des séquences de durée aléatoire : changement de vidéo ou saut à un autre moment, lecture à l'endroit ou à l'envers, vitesse variable, coupe franche ou fondu. Durées, probabilités, vitesses et fondus sont réglables ; chaque calque peut avoir son propre mix.
@@ -143,6 +156,20 @@ Onglet Forme ; touche **M** pour éditer sur l'aperçu ou directement sur la sor
   - **Couleur du fond** : garde ce qui se distingue de la couleur des bords (logo sur fond uni). Un PNG transparent est pris tel quel.
   - Retouches : baguette magique (clic : ajouter, clic droit ou Alt+clic : retirer), annuler, inverser, boucher les trous, lisser.
   - **Mapper l'objet** affiche la photo détourée avec son masque calé dessus, puis passe en mode placement. L'onglet **Photo** propose ensuite une vingtaine d'animations en un clic (contours dorés, aura, néon, comètes, verre brisé, lave…). **Masque seul** garde uniquement le masque vectoriel.
+
+## Mapping par caméra
+
+Onglet Caméra : une caméra regarde la scène, les objets et les personnes sont détectés en direct et colorés à leur place exacte, chacun de sa couleur.
+
+- **Caméra** : webcam, caméra USB ou iPhone posé près du Mac (Caméra de continuité, il apparaît dans la liste), ou caméra de l'iPad (app OZ Mapping, onglet Caméra › « Envoyer la caméra », même Wi-Fi). Cochez « Le calque … affiche la caméra » : le calque montre les éléments colorés (ou l'image brute de la caméra), avec ses effets, son opacité et sa fusion. Une case du tableau peut garder ce choix.
+- **Calage** : « Caler » projette du noir puis du blanc sur la sortie choisie et repère l'image projetée dans l'image de la caméra. Les 4 coins se règlent aussi à la main sur l'aperçu.
+- **Détection** :
+  - **Différence avec le fond** : « Mémoriser le fond » avec la scène vide (sortie éteinte un instant), puis tout ce qui arrive est détecté. Le fond suit lentement les changements de lumière.
+  - **Objets clairs** et **Objets sombres** : sans photo du fond (objets blancs devant un fond noir, par exemple).
+  - **Sujet (IA)** : le réseau U²-Net, plus lent.
+  - Réglages : sensibilité, taille minimale, nombre d'éléments (32 au plus), lissage, bords doux, trous bouchés, **marge**.
+- **Couleurs** : plein, contour, ou les deux. Les animations des groupes de calques (chenillard, vague, aléatoire, couleurs tournantes, VU-mètre…) parcourent les éléments de gauche à droite, au tempo. Un élément garde sa couleur tant qu'il est suivi.
+- **La caméra voit aussi ce qu'on projette.** La marge négative (par défaut) rétrécit un peu les éléments : la lumière qui déborde sur le fond n'est pas prise pour un objet, et une tache qui n'existerait que par sa propre lumière s'éteint d'elle-même. Évitez de projeter autre chose sur le fond pendant la détection, figez l'exposition de la caméra (option de l'app iPad), ou utilisez une caméra infrarouge.
 
 ## Rythme
 
@@ -310,11 +337,13 @@ Sous Windows, Ctrl remplace Cmd. Dans la scène 3D (souris sur la vue, onglet LE
 - `src/video.rs` : décodage via un processus `ffmpeg` (images RGBA cadencées par un thread : vitesse, pause, seek, boucle, lecture à l'envers) ; photos ; miniatures.
 - `src/renderer.rs` : composition OpenGL des calques et des sorties (fusion, fondus, maillage déformé, masque dans le shader, effets), captures hors écran pour les LEDs et la scène 3D.
 - `src/effects.rs` : paramètres d'effets, interpolation, presets intégrés et aléatoires.
+- `src/isf.rs`, `src/isf_gpu.rs`, `src/isf_store.rs` : shaders ISF (lecture et traduction en GLSL 3.30, rendu des passes, dépôts GitHub).
 - `src/generator.rs`, `src/paint.rs`, `src/road.rs`, `src/face.rs`, `src/face_mesh.rs` : visuels générés (motifs, taches de peinture, route cartoon, visage qui parle).
 - `src/surface.rs` : surfaces (grille Catmull-Rom, Bézier, triangle, ellipse), masques et leurs transformations, poignées d'édition.
 - `src/cutout.rs` : détourage des photos (U²-Net via tract, modèle de couleurs, baguette magique).
 - `src/mask.rs` : import SVG, contours d'une image détourée, rastérisation (tiny-skia).
 - `src/recorder.rs` : enregistrement MP4 via ffmpeg.
+- `src/camera.rs`, `src/camtrack.rs` : caméra en direct (ffmpeg, ou JPEG de l'iPad) ; détection, suivi et coloration des éléments, calage caméra → sortie (homographie).
 
 **Spectacle**
 - `src/leds.rs` : installation LED et scène 3D (contrôleurs, éléments, décor, groupes), couleurs (sortie, scénarios, son), envoi DDP et API JSON de WLED.
@@ -326,7 +355,7 @@ Sous Windows, Ctrl remplace Cmd. Dans la scène 3D (souris sur la vue, onglet LE
 - `src/automix.rs` : tirage des séquences du mix auto.
 
 **Application**
-- `src/app/` : interface egui, découpée par domaine. `mod.rs` (état, boucle), `panels.rs`, `layers.rs`, `grid.rs` (tableau), `playback.rs`, `output.rs` (sorties), `effects_ui.rs`, `visuals_ui.rs`, `shape_ui.rs`, `cutout_ui.rs`, `rhythm_ui.rs`, `leds_ui.rs` (scène 3D, LEDs, DMX), `laser_ui.rs`, `midi_ui.rs`, `net_ui.rs` (synchro réseau), `undo.rs`, `recording.rs`, `project_io.rs`, `shortcuts.rs`.
+- `src/app/` : interface egui, découpée par domaine. `mod.rs` (état, boucle), `panels.rs`, `layers.rs`, `grid.rs` (tableau), `playback.rs`, `output.rs` (sorties), `effects_ui.rs`, `visuals_ui.rs`, `shape_ui.rs`, `cutout_ui.rs`, `rhythm_ui.rs`, `leds_ui.rs` (scène 3D, LEDs, DMX), `laser_ui.rs`, `camera_ui.rs`, `midi_ui.rs`, `net_ui.rs` (synchro réseau), `undo.rs`, `recording.rs`, `project_io.rs`, `shortcuts.rs`.
 - `src/project.rs` : fichier projet `.ozmap`.
 - `src/screens.rs`, `src/thumbs.rs`, `src/cpu.rs` : écrans, miniatures en arrière-plan, mesure CPU.
 - `src/theme.rs`, `src/icons.rs` : apparence et icônes [Phosphor](https://phosphoricons.com) (police dans `assets/`, licence MIT).

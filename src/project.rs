@@ -46,6 +46,8 @@ pub struct LayerConfig {
     pub clip: Option<PathBuf>,
     /// Le calque affiche le dessin fait à distance (iPad, téléphone) à la place de sa vidéo.
     pub sketch: bool,
+    /// Le calque affiche la caméra (éléments détectés et colorés, ou son image) à la place de sa vidéo.
+    pub camera: bool,
     /// Sortie (index dans `Project::outputs`) où ce calque est affiché.
     pub output: usize,
     /// Ligne du tableau : cases enregistrées pour ce calque (index = colonne).
@@ -54,6 +56,10 @@ pub struct LayerConfig {
     pub group: u32,
     /// Bassin de chimie de ce calque : contenu enregistré (image) et réglages.
     pub chem: Option<ChemSaved>,
+    /// Réglages des shaders ISF utilisés sur ce calque : nom du shader → (réglage → valeur).
+    pub isf_params: std::collections::BTreeMap<String, std::collections::BTreeMap<String, [f32; 4]>>,
+    /// Oscillateurs qui font varier des réglages du calque (effets, visuel, shader).
+    pub lfos: Vec<crate::lfo::Lfo>,
 }
 
 /// Bassin de chimie enregistré.
@@ -114,6 +120,8 @@ pub struct Cell {
     pub paused: Option<bool>,
     /// La case montre le dessin de l'iPad (absent dans une case plus ancienne : non).
     pub drawing: Option<bool>,
+    /// La case montre la caméra (absent dans une case plus ancienne : non).
+    pub camera: Option<bool>,
 }
 
 impl Default for Cell {
@@ -138,6 +146,7 @@ impl Default for Cell {
             reverse: None,
             paused: None,
             drawing: None,
+            camera: None,
         }
     }
 }
@@ -176,10 +185,13 @@ impl Default for LayerConfig {
             mask: Mask::default(),
             clip: None,
             sketch: false,
+            camera: false,
             output: 0,
             cells: Vec::new(),
             group: 0,
             chem: None,
+            isf_params: Default::default(),
+            lfos: Vec::new(),
         }
     }
 }
@@ -211,6 +223,8 @@ pub struct Project {
     pub media_folders: Vec<PathBuf>,
     /// Dessin fait sur l'iPad (traits et photos posées dedans).
     pub drawing: Option<crate::sketch::DrawingDoc>,
+    /// Mapping par caméra : source, calage, détection, couleurs.
+    pub camera: crate::camtrack::CamSetup,
 }
 
 /// Une sortie : sa fenêtre affiche les calques qui lui sont attribués.
@@ -485,6 +499,7 @@ impl Default for Project {
             groups: Vec::new(),
             media_folders: Vec::new(),
             drawing: None,
+            camera: Default::default(),
         }
     }
 }

@@ -50,7 +50,10 @@ impl OzApp {
         // OZ_SKETCH=1 : serveur toujours lancé (installation sans écran de contrôle, essais).
         // Dessin enregistré qu'un calque montre : le serveur le dessine (même sans iPad).
         let has_drawing = self.project.drawing.as_ref().is_some_and(|d| !d.is_empty()) && self.project.layers.iter().any(|l| l.sketch);
-        let wanted = self.right_tab == RightTab::Sketch || std::env::var_os("OZ_SKETCH").is_some() || has_drawing;
+        let wanted = self.right_tab == RightTab::Sketch
+            || std::env::var_os("OZ_SKETCH").is_some()
+            || has_drawing
+            || self.camera_wants_server();
         if let Some(server) = &self.sketch.server {
             let useless = !wanted && server.clients() == 0 && server.strokes() == 0 && server.stickers() == 0;
             let now = self.clock();
@@ -512,6 +515,8 @@ impl OzApp {
         let mut fx = cfg.effects;
         let params: Vec<_> = crate::midi::FX_PARAMS
             .iter()
+            // Les réglages montrés sur l'iPad : les principaux (la table complète sert aux LFO et au MIDI).
+            .take(28)
             .enumerate()
             .filter_map(|(k, &(name, lo, hi))| {
                 let v = *crate::midi::fx_param(&mut fx, k)?;
@@ -598,6 +603,9 @@ impl OzApp {
         let mut on = self.project.layers[i].sketch;
         if ui.checkbox(&mut on, format!("Le calque « {name} » affiche le dessin")).changed() {
             self.project.layers[i].sketch = on;
+            if on {
+                self.project.layers[i].camera = false;
+            }
         }
         ui.label(
             egui::RichText::new(

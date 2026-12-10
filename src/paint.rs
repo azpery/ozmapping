@@ -195,7 +195,7 @@ mod tests {
     fn beats_drop_a_big_splash() {
         let mut s = Spawner::default();
         let mut r = rng();
-        let pulse = Pulse { beat: true, env: 1.0, level: 0.8, bass: 0.9, high: 0.0 };
+        let pulse = Pulse { beat: true, env: 1.0, level: 0.8, bass: 0.9, high: 0.0, ..Default::default() };
         let d = s.step(Some(&pulse), 1.0 / 60.0, 1.0, &look(), &mut r);
         assert!((2..=3).contains(&d.count), "temps fort : {} taches", d.count);
         assert!(d.drops[0].radius > 0.05);
@@ -226,7 +226,7 @@ mod tests {
     fn impacts_push_then_fade() {
         let mut s = Spawner::default();
         let mut r = rng();
-        let pulse = Pulse { beat: true, env: 0.5, level: 0.5, bass: 0.5, high: 0.0 };
+        let pulse = Pulse { beat: true, env: 0.5, level: 0.5, bass: 0.5, high: 0.0, ..Default::default() };
         let d = s.step(Some(&pulse), 1.0 / 60.0, 1.0, &look(), &mut r);
         assert_eq!(d.impact_count, 1);
         let quiet = Pulse::default();

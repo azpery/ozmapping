@@ -55,6 +55,8 @@ pub struct LayerDraw {
     pub grid: bool,
     pub phases: Phases,
     pub generator: GenDraw,
+    /// Shaders ISF du générateur (motif de départ et d'arrivée), avec leurs réglages.
+    pub isf: Vec<crate::isf_gpu::IsfDraw>,
     /// Destruction : avancement (0..1) et point d'impact (coordonnées de sortie).
     pub shatter: f32,
     pub shatter_center: [f32; 2],
@@ -87,6 +89,11 @@ pub struct GenDraw {
     pub face: crate::face::FaceDraw,
     /// Chimie : gouttes de l'image, iPad penché ou secoué, pas de simulation.
     pub chem: crate::chem::ChemDraw,
+    /// Définition du rendu, en pixels : celle de la surface sur la sortie, à la qualité choisie
+    /// (voir `GenQuality`). (0, 0) : définition par défaut.
+    pub size: (u32, u32),
+    /// Empreinte des réglages des shaders ISF (un réglage changé = nouveau rendu, même à l'arrêt).
+    pub isf_rev: u64,
 }
 
 impl GenDraw {
@@ -240,6 +247,76 @@ struct VideoTexture {
 }
 
 /// Texture où un calque reçoit son visuel généré (rendu à part, une fois par image).
+/// Coût d'un visuel généré : temps passé par la carte graphique à le calculer.
+#[derive(Clone, Copy, Debug)]
+pub struct GenCost {
+    /// Motifs mesurés (départ, arrivée) : la mesure repart de zéro quand ils changent.
+    pub patterns: (Pattern, Pattern),
+    /// Millisecondes par million de pixels calculés (lissé).
+    pub ms_per_mpx: f32,
+    /// Nombre de mesures prises en compte.
+    pub samples: u32,
+}
+
+/// Mesure du temps de calcul des visuels générés (requêtes `TIME_ELAPSED`, lues une fois
+/// prêtes : jamais d'attente de la carte graphique).
+#[derive(Default)]
+struct GenTimer {
+    /// Mesures demandées, pas encore lues : requête, calque, motifs, pixels calculés.
+    pending: Vec<(glow::Query, u64, (Pattern, Pattern), u32)>,
+    free: Vec<glow::Query>,
+    costs: HashMap<u64, GenCost>,
+}
+
+impl GenTimer {
+    /// Mesures en attente au plus : au-delà, la carte ne répond pas, on cesse de demander.
+    const MAX_PENDING: usize = 48;
+
+    /// Lit les mesures arrivées.
+    unsafe fn collect(&mut self, gl: &glow::Context) {
+        let mut k = 0;
+        while k < self.pending.len() {
+            let (q, layer, patterns, pixels) = self.pending[k];
+            // Lecture par adresse (aucun tampon de requêtes n'est lié) : la lecture directe de
+            // glow passe par une fonction d'OpenGL 4.5, absente sur macOS.
+            let read = |what: u32| {
+                let mut value = 0u64;
+                unsafe { gl.get_query_parameter_u64_with_offset(q, what, &raw mut value as usize) };
+                value
+            };
+            if read(glow::QUERY_RESULT_AVAILABLE) == 0 {
+                k += 1;
+                continue;
+            }
+            let ns = read(glow::QUERY_RESULT);
+            self.pending.remove(k);
+            self.free.push(q);
+            let per_mpx = ns as f32 * 1e-6 / (pixels.max(1) as f32 * 1e-6);
+            match self.costs.get_mut(&layer).filter(|c| c.patterns == patterns) {
+                Some(c) => {
+                    // La première mesure d'un visuel compte sa mise en route : elle est remplacée.
+                    let keep = if c.samples <= 1 { 0.0 } else { 0.85 };
+                    c.ms_per_mpx = c.ms_per_mpx * keep + per_mpx * (1.0 - keep);
+                    c.samples = c.samples.saturating_add(1);
+                }
+                None => {
+                    self.costs.insert(layer, GenCost { patterns, ms_per_mpx: per_mpx, samples: 1 });
+                }
+            }
+        }
+    }
+
+    unsafe fn begin(&mut self, gl: &glow::Context, layer: u64, patterns: (Pattern, Pattern), pixels: u32) -> bool {
+        if self.pending.len() >= Self::MAX_PENDING {
+            return false;
+        }
+        let Some(q) = self.free.pop().or_else(|| unsafe { gl.create_query().ok() }) else { return false };
+        unsafe { gl.begin_query(glow::TIME_ELAPSED, q) };
+        self.pending.push((q, layer, patterns, pixels));
+        true
+    }
+}
+
 struct GenTarget {
     fbo: glow::Framebuffer,
     texture: glow::Texture,
@@ -293,6 +370,12 @@ pub struct Renderer {
     /// Bassins du visuel « Chimie » (programmes créés au premier usage), ou l'erreur qui l'a empêché.
     chem: Option<crate::chem_gpu::ChemRenderer>,
     chem_error: Option<String>,
+    /// Shaders ISF de la communauté (programmes compilés au premier usage).
+    isf: crate::isf_gpu::IsfRenderer,
+    /// Temps de calcul des visuels générés, mesuré sur la carte graphique.
+    gen_timer: GenTimer,
+    /// Filtrage anisotrope disponible (textures vues de biais plus nettes).
+    aniso: bool,
     /// Cible hors écran de l'enregistrement vidéo.
     capture_target: Option<GenTarget>,
     /// Cibles hors écran des images lues pour les LEDs et la scène 3D, une par sortie.
@@ -693,6 +776,11 @@ uniform float u_voxels;
 uniform int u_gen_a;
 uniform int u_gen_b;
 uniform sampler2D u_gen_tex;
+// Shaders ISF du motif de départ et d'arrivée (dessinés à part, y vers le haut).
+uniform sampler2D u_isf_a;
+uniform sampler2D u_isf_b;
+// Taille de la texture du visuel généré.
+uniform vec2 u_gen_size;
 uniform int u_gen_on;
 uniform float u_gen_fade;
 uniform float u_gen_mix;
@@ -2114,7 +2202,21 @@ void main() {
         float w = k == 0 ? 1.0 - u_gen_fade : u_gen_fade;
         if (kind == 0 || w <= 0.0) continue;
         for (int j = 0; j < 4; j++) pal[j] = k == 0 ? u_pal_a[j] : u_pal_b[j];
-        vec4 g = generate(kind, pal, uv);
+        vec4 g;
+        if (kind == 36) {
+            // Shader ISF : son image, avec sa transparence (couleur prémultipliée).
+            vec2 q = vec2(uv.x, 1.0 - uv.y);
+            vec4 t = k == 0 ? texture(u_isf_a, q) : texture(u_isf_b, q);
+            // Beaucoup de shaders dessinent sans renseigner la transparence (alpha nul ou plus
+            // faible que la couleur) : leur lumière compte alors telle quelle, sur fond noir.
+            vec3 c = clamp(t.rgb, 0.0, 1.0);
+            float a = clamp(t.a, 0.0, 1.0);
+            float m = max(c.r, max(c.g, c.b));
+            float k = a >= m ? a : mix(1.0, a, a / max(m, 1e-4));
+            g = vec4(c * k, max(a, m));
+        } else {
+            g = generate(kind, pal, uv);
+        }
         col += g.rgb * w;
         cover += g.a * w;
     }
@@ -2158,22 +2260,63 @@ float in_frame(vec2 uv) {
     return step(0.0, uv.x) * step(uv.x, 1.0) * step(0.0, uv.y) * step(uv.y, 1.0);
 }
 
+// ------------------------------------------------------------------ lecture nette des images
+// Pente des coordonnées de la surface d'un pixel de la sortie au suivant, calculée une fois
+// avant les effets (elle est lisse : pas de couture là où un effet replie l'image).
+vec2 g_dx = vec2(0.0);
+vec2 g_dy = vec2(0.0);
+// Lecture principale de l'image (les lectures annexes des effets restent simples).
+bool g_hq = false;
+
+// Agrandissement bicubique (Catmull-Rom, 5 lectures) : contours nets, sans escaliers ni flou.
+vec4 tex_cubic(sampler2D tex, vec2 uv, vec2 size) {
+    vec2 pos = uv * size;
+    vec2 tc = floor(pos - 0.5) + 0.5;
+    vec2 f = pos - tc;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    vec2 w3 = f * f * (-0.5 + 0.5 * f);
+    vec2 w12 = w1 + w2;
+    vec2 t0 = (tc - 1.0) / size;
+    vec2 t3 = (tc + 2.0) / size;
+    vec2 t12 = (tc + w2 / w12) / size;
+    float wa = w12.x * w0.y, wb = w0.x * w12.y, wc = w12.x * w12.y, wd = w3.x * w12.y, we = w12.x * w3.y;
+    vec4 r = textureLod(tex, vec2(t12.x, t0.y), 0.0) * wa
+           + textureLod(tex, vec2(t0.x, t12.y), 0.0) * wb
+           + textureLod(tex, t12, 0.0) * wc
+           + textureLod(tex, vec2(t3.x, t12.y), 0.0) * wd
+           + textureLod(tex, vec2(t12.x, t3.y), 0.0) * we;
+    return clamp(r / (wa + wb + wc + wd + we), 0.0, 1.0);
+}
+
+// Lecture d'une image de taille `size` : réduite, elle passe par ses niveaux de détail (pas de
+// scintillement) ; agrandie, par le filtre bicubique. `dx`, `dy` : pente de `uv` par pixel.
+vec4 tex_sharp(sampler2D tex, vec2 uv, vec2 size, vec2 dx, vec2 dy) {
+    float rho = max(length(dx * size), length(dy * size));
+    if (g_hq && rho < 0.95 && min(size.x, size.y) > 2.0) return tex_cubic(tex, uv, size);
+    return textureGrad(tex, uv, dx, dy);
+}
+
 vec3 fetch(vec2 uv) {
     vec2 ua = fit_uv(uv, u_size_a);
     vec2 ub = fit_uv(uv, u_size_b);
     vec3 a = vec3(0.0);
     float aa = 0.0;
     if (u_has_a == 1) {
-        vec4 ta = texture(u_tex_a, ua) * in_frame(ua);
+        // Le cadrage change l'échelle : la pente est mesurée à travers lui.
+        vec4 ta = tex_sharp(u_tex_a, ua, u_size_a, fit_uv(uv + g_dx, u_size_a) - ua, fit_uv(uv + g_dy, u_size_a) - ua) * in_frame(ua);
         a = ta.rgb;
         aa = ta.a;
         g_src_a = max(g_src_a, ta.a);
     }
-    vec3 b = u_has_b == 1 ? texture(u_tex_b, ub).rgb * in_frame(ub) : vec3(0.0);
+    vec3 b = u_has_b == 1
+        ? tex_sharp(u_tex_b, ub, u_size_b, fit_uv(uv + g_dx, u_size_b) - ub, fit_uv(uv + g_dy, u_size_b) - ub).rgb * in_frame(ub)
+        : vec3(0.0);
     vec3 video = mix(a, b, u_mix);
     if (u_gen_on == 0) return video;
     // Visuel généré, calculé à part une fois par image (alpha = part de motif).
-    vec4 g = texture(u_gen_tex, uv);
+    vec4 g = tex_sharp(u_gen_tex, uv, u_gen_size, g_dx, g_dy);
     // Dessin à distance : il reste par-dessus le visuel généré de son calque.
     if (u_src_alpha == 1) return a + g.rgb * u_gen_mix * (1.0 - aa);
     return mix(video, g.rgb + video * (1.0 - g.a), u_gen_mix);
@@ -2352,6 +2495,8 @@ void main() {
     // 0. Destruction : position d'origine du morceau qui recouvre ce point.
     vec2 pos = v_pos;
     vec2 tex_uv = v_uv;
+    g_dx = dFdx(v_uv);
+    g_dy = dFdy(v_uv);
     float piece_a = 1.0, crack = 0.0, shade = 1.0;
     {
         // Passage position de sortie → coordonnées texture, localement (le maillage est lisse).
@@ -2636,12 +2781,14 @@ void main() {
 
     // 4. Échantillonnage (avec décalage RVB)
     vec3 col;
+    g_hq = true;
     if (u_rgb_shift > 0.0) {
         vec2 off = vec2(u_rgb_shift, u_rgb_shift * 0.3);
         col = vec3(fetch(uv + off).r, fetch(uv).g, fetch(uv - off).b);
     } else {
         col = fetch(uv);
     }
+    g_hq = false;
     if (u_anaglyph > 0.0) {
         // Anaglyphe : rouge et cyan décalés, d'autant plus que le point est clair (fausse profondeur).
         vec2 off = vec2(u_anaglyph * (0.5 + luma(col)), 0.0);
@@ -2881,6 +3028,9 @@ impl Renderer {
                 face_error: None,
                 chem: None,
                 chem_error: None,
+                isf: Default::default(),
+                gen_timer: Default::default(),
+                aniso: gl.supported_extensions().iter().any(|e| e.ends_with("texture_filter_anisotropic")),
                 capture_target: None,
                 led_targets: HashMap::new(),
                 output_targets: HashMap::new(),
@@ -2919,6 +3069,58 @@ impl Renderer {
         }
     }
 
+    /// Texture lue en réduction : niveaux de détail (mipmaps) et filtrage anisotrope, pour une
+    /// image nette et sans scintillement quand elle est affichée plus petite ou de biais.
+    /// (La texture doit être celle en place ; ses niveaux sont à recalculer après chaque envoi.)
+    unsafe fn use_mipmaps(&self, gl: &glow::Context) {
+        unsafe {
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_LINEAR as i32);
+            if self.aniso {
+                gl.tex_parameter_f32(glow::TEXTURE_2D, glow::TEXTURE_MAX_ANISOTROPY_EXT, 8.0);
+            }
+        }
+    }
+
+    /// Essaie tous les shaders ISF installés : (nom, erreur de compilation, image restée noire).
+    pub fn isf_check_all(&mut self, gl: &glow::Context) -> Vec<(String, Option<String>, bool)> {
+        unsafe {
+            gl.disable(glow::SCISSOR_TEST);
+            gl.disable(glow::BLEND);
+            gl.bind_vertex_array(Some(self.vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+            let full: [f32; 24] = [
+                0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, //
+                0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0,
+            ];
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, as_bytes(&full), glow::STREAM_DRAW);
+            let report = self.isf.probe_all(gl, self.black);
+            gl.bind_vertex_array(None);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            gl.use_program(None);
+            report
+        }
+    }
+
+    /// Shaders ISF qui n'ont pas compilé.
+    pub fn isf_broken(&self) -> Vec<u32> {
+        self.isf.errors.keys().copied().collect()
+    }
+
+    /// Erreur de compilation d'un shader ISF, s'il y en a une.
+    pub fn isf_error(&self, id: u32) -> Option<String> {
+        self.isf.error(id).map(str::to_owned)
+    }
+
+    /// Définition actuelle du visuel généré d'un calque.
+    /// Coût mesuré du visuel généré d'un calque (rien tant qu'aucune mesure n'est arrivée).
+    pub fn gen_cost(&self, layer: u64) -> Option<GenCost> {
+        self.gen_timer.costs.get(&layer).copied()
+    }
+
+    pub fn gen_size(&self, layer: u64) -> Option<(u32, u32)> {
+        self.gen_targets.get(&layer).map(|t| t.size)
+    }
+
     pub fn destroy(&mut self, gl: &glow::Context) {
         unsafe {
             gl.delete_program(self.program);
@@ -2927,6 +3129,13 @@ impl Renderer {
             gl.delete_program(self.blit_program);
             if let Some(mut chem) = self.chem.take() {
                 chem.destroy(gl);
+            }
+            self.isf.destroy(gl);
+            for (q, ..) in self.gen_timer.pending.drain(..) {
+                gl.delete_query(q);
+            }
+            for q in self.gen_timer.free.drain(..) {
+                gl.delete_query(q);
             }
             for (_, t) in self.output_targets.drain() {
                 gl.delete_framebuffer(t.fbo);
@@ -3025,14 +3234,16 @@ impl Renderer {
     fn upload(&mut self, gl: &glow::Context, src: &SourceRef) -> Option<(glow::Texture, (u32, u32))> {
         let guard = src.frame.lock().unwrap();
         let frame = guard.as_ref()?;
-        let entry = match self.textures.entry(src.key) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => e.insert(VideoTexture {
-                texture: unsafe { Self::create_texture(gl).ok()? },
-                frame_id: 0,
-                size: (1, 1),
-            }),
-        };
+        if !self.textures.contains_key(&src.key) {
+            let texture = unsafe {
+                let t = Self::create_texture(gl).ok()?;
+                self.use_mipmaps(gl);
+                gl.generate_mipmap(glow::TEXTURE_2D);
+                t
+            };
+            self.textures.insert(src.key, VideoTexture { texture, frame_id: 0, size: (1, 1) });
+        }
+        let entry = self.textures.get_mut(&src.key)?;
         if entry.frame_id != frame.id {
             unsafe {
                 gl.bind_texture(glow::TEXTURE_2D, Some(entry.texture));
@@ -3066,6 +3277,7 @@ impl Renderer {
                     );
                     entry.size = size;
                 }
+                gl.generate_mipmap(glow::TEXTURE_2D);
             }
             entry.frame_id = frame.id;
         }
@@ -3141,6 +3353,8 @@ impl Renderer {
             }
             keep
         });
+        let targets = &self.gen_targets;
+        self.gen_timer.costs.retain(|key, _| targets.contains_key(key));
         self.paint_sims.retain(|key, sim| {
             let keep = alive(Res::Paint, *key);
             if !keep {
@@ -3155,6 +3369,7 @@ impl Renderer {
         if let Some(chem) = &mut self.chem {
             unsafe { chem.forget_unused(gl) };
         }
+        unsafe { self.isf.forget_unused(gl) };
         self.seen.retain(|_, t| now.duration_since(*t) < GRACE);
     }
 
@@ -3162,6 +3377,7 @@ impl Renderer {
     /// par image (l'aperçu et la sortie partagent le résultat).
     unsafe fn render_generators(&mut self, gl: &glow::Context, p: &DrawParams) {
         unsafe {
+            self.gen_timer.collect(gl);
             if !p.layers.iter().any(|l| l.generator.is_active()) {
                 return;
             }
@@ -3190,17 +3406,21 @@ impl Renderer {
                 // Les visuels 3D (lancer de rayons) sont calculés en plus basse définition.
                 // La route, dessinée au trait, garde une définition intermédiaire.
                 let uses = |f: fn(Pattern) -> bool| f(g.from) || f(g.to);
-                let h: u32 = if uses(Pattern::is_3d) {
-                    540
-                } else if uses(|p| p == Pattern::Face) {
-                    // Le visage est un maillage, peu coûteux : pleine définition.
-                    1080
-                } else if uses(|p| p == Pattern::Road) {
-                    720
+                let size = if g.size.0 > 0 && g.size.1 > 0 {
+                    // Définition demandée : celle de la surface à l'écran, à la qualité choisie.
+                    (g.size.0.clamp(16, 8192), g.size.1.clamp(16, 8192))
                 } else {
-                    900
+                    let h: u32 = if uses(Pattern::is_3d) {
+                        540
+                    } else if uses(|p| p == Pattern::Face) {
+                        1080
+                    } else if uses(|p| p == Pattern::Road) {
+                        720
+                    } else {
+                        900
+                    };
+                    (((h as f32) * g.aspect.clamp(0.2, 5.0)) as u32, h)
                 };
-                let size = (((h as f32) * g.aspect.clamp(0.2, 5.0)) as u32, h);
                 let Some(target) = self.gen_target(gl, k, size) else {
                     continue;
                 };
@@ -3208,7 +3428,28 @@ impl Renderer {
                     continue;
                 }
                 target.last = Some(*g);
+                let timed = self.gen_timer.begin(gl, k, (g.from, g.to), size.0 * size.1);
+                let Some(target) = self.gen_targets.get(&k) else { continue };
                 let fbo = target.fbo;
+                let gen_texture = target.texture;
+                // Shaders ISF : chacun est dessiné dans sa propre image, lue par la passe ci-dessous.
+                let mut isf_tex: [Option<glow::Texture>; 2] = [None, None];
+                if g.from.isf().is_some() || g.to.isf().is_some() {
+                    let video = [layer.a.as_ref().and_then(|s| self.upload(gl, s)), layer.b.as_ref().and_then(|s| self.upload(gl, s))];
+                    gl.bind_vertex_array(Some(self.vao));
+                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+                    for (slot, pattern) in [g.from, g.to].into_iter().enumerate() {
+                        let Some(id) = pattern.isf() else { continue };
+                        if slot == 1 && g.from.isf() == Some(id) {
+                            isf_tex[1] = isf_tex[0];
+                            continue;
+                        }
+                        let Some(d) = layer.isf.iter().find(|d| d.id == id) else { continue };
+                        isf_tex[slot] = self.isf.render_filled(gl, k, d, size, g.time, video, self.black);
+                    }
+                    gl.bind_vertex_array(Some(self.vao));
+                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+                }
                 // Taches de peinture : une étape de simulation, dont le résultat est lu ensuite.
                 let paint = if g.uses_paint() { self.step_paint(gl, k, g) } else { None };
                 // Visage qui parle : la tête est dessinée dans sa propre texture, lue ensuite (unité 5).
@@ -3252,13 +3493,31 @@ impl Renderer {
                     gl.uniform_1_i32(gl.get_uniform_location(self.gen_program, "u_face_tex").as_ref(), 5);
                     gl.active_texture(glow::TEXTURE0);
                 }
+                if paint.is_none() {
+                    // Aucune unité sans texture : les lectures inutilisées du shader pointent sur l'unité 0.
+                    gl.active_texture(glow::TEXTURE0);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(self.black));
+                }
+                for (unit, name, tex) in [(7u32, "u_isf_a", isf_tex[0]), (8, "u_isf_b", isf_tex[1])] {
+                    gl.active_texture(glow::TEXTURE0 + unit);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(tex.unwrap_or(self.black)));
+                    gl.uniform_1_i32(gl.get_uniform_location(self.gen_program, name).as_ref(), unit as i32);
+                }
+                gl.active_texture(glow::TEXTURE0);
                 gl.draw_arrays(glow::TRIANGLES, 0, 6);
+                // Niveaux de détail : le visuel reste net et lisse affiché plus petit que calculé.
+                gl.bind_texture(glow::TEXTURE_2D, Some(gen_texture));
+                gl.generate_mipmap(glow::TEXTURE_2D);
+                gl.bind_texture(glow::TEXTURE_2D, None);
                 if paint.is_some() {
                     for unit in 0..2 {
                         gl.active_texture(glow::TEXTURE0 + unit);
                         gl.bind_texture(glow::TEXTURE_2D, None);
                     }
                     gl.active_texture(glow::TEXTURE0);
+                }
+                if timed {
+                    gl.end_query(glow::TIME_ELAPSED);
                 }
             }
             gl.bind_framebuffer(glow::FRAMEBUFFER, prev_fbo);
@@ -3330,6 +3589,8 @@ impl Renderer {
                     glow::UNSIGNED_BYTE,
                     glow::PixelUnpackData::Slice(None),
                 );
+                self.use_mipmaps(gl);
+                gl.generate_mipmap(glow::TEXTURE_2D);
                 gl.bind_texture(glow::TEXTURE_2D, None);
                 let fbo = gl.create_framebuffer().ok()?;
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
@@ -3472,8 +3733,8 @@ impl Renderer {
             let loc = |name: &str| gl.get_uniform_location(program, name);
             let f = |name: &str, v: f32| gl.uniform_1_f32(loc(name).as_ref(), v);
             let i = |name: &str, v: i32| gl.uniform_1_i32(loc(name).as_ref(), v);
-            i("u_gen_a", g.from as i32);
-            i("u_gen_b", g.to as i32);
+            i("u_gen_a", g.from.index());
+            i("u_gen_b", g.to.index());
             f("u_gen_fade", g.fade.clamp(0.0, 1.0));
             f("u_gen_time", g.time);
             f("u_gen_hue", g.hue);
@@ -3777,6 +4038,14 @@ impl Renderer {
                 }
                 None => i("u_has_mask", 0),
             }
+            // Sans masque ou sans forme, leurs unités gardent une texture valide (noire).
+            for (unit, missing) in [(glow::TEXTURE2, mask.is_none()), (glow::TEXTURE3, shape.is_none())] {
+                if missing {
+                    gl.active_texture(unit);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(self.black));
+                    gl.active_texture(glow::TEXTURE0);
+                }
+            }
             match shape {
                 Some((s, tex)) => {
                     gl.active_texture(glow::TEXTURE3);
@@ -3854,6 +4123,8 @@ impl Renderer {
             gl.bind_texture(glow::TEXTURE_2D, Some(gen_tex.unwrap_or(self.black)));
             gl.active_texture(glow::TEXTURE0);
             i("u_gen_tex", 4);
+            let gs = self.gen_targets.get(&layer.id).map_or((1, 1), |t| t.size);
+            gl.uniform_2_f32(loc("u_gen_size").as_ref(), gs.0 as f32, gs.1 as f32);
             // Sans vidéo, rien à mélanger : le générateur est montré entier.
             f("u_gen_mix", if a.is_none() && b.is_none() { 1.0 } else { g.mix.clamp(0.0, 1.0) });
             gl.uniform_3_f32(loc("u_shape_color").as_ref(), fx.shape_color[0], fx.shape_color[1], fx.shape_color[2]);
@@ -3938,6 +4209,30 @@ impl Renderer {
             gl.draw_arrays(glow::TRIANGLES, 0, (layer.mesh.len() / 4) as i32);
         }
     }
+}
+
+/// Densité d'un maillage de surface (`[x, y, u, v]` par sommet, triangles) sur une sortie de
+/// taille `out` : nombre de pixels couverts par l'image entière, en largeur et en hauteur, là
+/// où elle est la plus étirée. C'est la définition qu'il faut à son image pour rester nette.
+pub fn mesh_density(mesh: &[f32], out: (f32, f32)) -> (f32, f32) {
+    let mut best = (0.0f32, 0.0f32);
+    for t in mesh.chunks_exact(12) {
+        let p = |k: usize| [t[k * 4] * out.0, t[k * 4 + 1] * out.1];
+        let q = |k: usize| [t[k * 4 + 2], t[k * 4 + 3]];
+        let (p0, p1, p2, q0, q1, q2) = (p(0), p(1), p(2), q(0), q(1), q(2));
+        let (du1, dv1, du2, dv2) = (q1[0] - q0[0], q1[1] - q0[1], q2[0] - q0[0], q2[1] - q0[1]);
+        let det = du1 * dv2 - du2 * dv1;
+        if det.abs() < 1e-9 {
+            continue;
+        }
+        let (e1, e2) = ([p1[0] - p0[0], p1[1] - p0[1]], [p2[0] - p0[0], p2[1] - p0[1]]);
+        // Colonnes de la jacobienne position ← (u, v).
+        let ju = [(e1[0] * dv2 - e2[0] * dv1) / det, (e1[1] * dv2 - e2[1] * dv1) / det];
+        let jv = [(e2[0] * du1 - e1[0] * du2) / det, (e2[1] * du1 - e1[1] * du2) / det];
+        best.0 = best.0.max(ju[0].hypot(ju[1]));
+        best.1 = best.1.max(jv[0].hypot(jv[1]));
+    }
+    best
 }
 
 /// Ajoute au painter egui un rectangle dessiné par le renderer.
@@ -4037,6 +4332,15 @@ mod tests {
             let back = apply(inv, apply(m, p));
             assert!((back[0] - p[0]).abs() < 1e-4 && (back[1] - p[1]).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn mesh_density_of_a_half_width_quad() {
+        // Surface sur la moitié gauche d'une sortie 1920 × 1080.
+        let v = |x: f32, y: f32| [x * 0.5, y, x, y];
+        let mesh: Vec<f32> = [v(0., 0.), v(1., 0.), v(1., 1.), v(0., 0.), v(1., 1.), v(0., 1.)].concat();
+        let d = mesh_density(&mesh, (1920.0, 1080.0));
+        assert!((d.0 - 960.0).abs() < 0.5 && (d.1 - 1080.0).abs() < 0.5, "{d:?}");
     }
 
     #[test]

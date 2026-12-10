@@ -211,6 +211,16 @@ final class Link: NSObject, ObservableObject, URLSessionDelegate, URLSessionWebS
         receive(t, g)
     }
 
+    /// Liaison à part pour la caméra de l'iPad (images JPEG vers l'ordinateur). Elle passe par la
+    /// même session : le certificat de l'ordinateur y est accepté.
+    func cameraSocket() -> URLSessionWebSocketTask {
+        var c = URLComponents(url: base, resolvingAgainstBaseURL: false)!
+        c.scheme = base.scheme == "http" ? "ws" : "wss"
+        c.path = "/camera"
+        c.query = nil
+        return session.webSocketTask(with: c.url!)
+    }
+
     private func receive(_ t: URLSessionWebSocketTask, _ g: Int) {
         t.receive { [weak self] result in
             DispatchQueue.main.async {

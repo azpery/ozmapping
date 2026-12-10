@@ -64,6 +64,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleVersion</key><string>$VERSION</string>
     <key>LSMinimumSystemVersion</key><string>11.0</string>
     <key>NSMicrophoneUsageDescription</key><string>OZ Mapping écoute le son pour faire réagir les effets au rythme.</string>
+    <key>NSAudioCaptureUsageDescription</key><string>OZ Mapping écoute le son joué par l'ordinateur pour faire réagir les effets au rythme.</string>
+    <key>NSCameraUsageDescription</key><string>OZ Mapping regarde la scène avec la caméra pour détecter les objets et les colorer (mapping par caméra).</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.video</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSHumanReadableCopyright</key><string>OZ Mapping</string>

@@ -28,13 +28,16 @@ use crate::theme::{self, BG, CARD, TEXT, TEXT_WEAK, WARN, with_icon};
 use crate::thumbs::Thumbnails;
 use crate::video::{self, VideoPlayer};
 
+mod camera_ui;
 mod cutout_ui;
 mod effects_ui;
 mod files;
 mod grid;
+mod isf_ui;
 mod layer_runtime;
 mod layers;
 mod laser_ui;
+mod lfo_ui;
 mod layout_ui;
 mod media_folders;
 mod leds_ui;
@@ -53,11 +56,13 @@ mod undo;
 mod visuals_ui;
 mod widgets;
 
+use camera_ui::*;
 use cutout_ui::*;
 use files::*;
 use grid::*;
 use layer_runtime::*;
 use laser_ui::*;
+use lfo_ui::*;
 use leds_ui::*;
 use midi_ui::*;
 use net_ui::*;
@@ -79,6 +84,8 @@ struct Session {
     output_screen: Option<String>,
     rhythm_source: rhythm::Source,
     rhythm_band: rhythm::Band,
+    /// Égaliseur du rythme : bandes et sensibilités réglées à la main.
+    rhythm_eq: rhythm::Eq,
     bpm: Option<f32>,
     /// Contrôleur MIDI : port et commandes assignées (indépendants du projet).
     midi: crate::midi::MidiSetup,
@@ -88,6 +95,17 @@ struct Session {
     dmx_live: bool,
     /// Synchronisation avec les autres OZ Mapping du réseau local.
     net: crate::net::NetSettings,
+    /// Qualité d'image des visuels générés (dépend de la machine, pas du projet).
+    gen_quality: crate::generator::GenQuality,
+    /// Dépôts GitHub de shaders ISF suivis (aucun : ceux proposés d'office).
+    isf_repos: Option<Vec<String>>,
+    /// Visuels et shaders favoris : ceux montrés à gauche, sous les médias.
+    gen_favorites: Vec<Pattern>,
+    /// Paramètres vidéo de la machine (0 : valeur d'origine) : hauteur maximale de décodage
+    /// des vidéos, part de la durée d'une image laissée aux visuels, définition minimale.
+    video_max_height: u32,
+    gen_share: f32,
+    gen_min_scale: f32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -111,10 +129,12 @@ enum RightTab {
     Sketch,
     /// Disposition des vidéoprojecteurs : orientation, écran, masques de chaque sortie.
     Layout,
+    /// Mapping par caméra : objets détectés et colorés en direct.
+    Camera,
 }
 
 impl RightTab {
-    const COUNT: usize = 12;
+    const COUNT: usize = 13;
 
     /// Onglets horizontaux de chaque onglet latéral (vide : une seule page).
     fn sections(self) -> &'static [(&'static str, &'static str)] {
@@ -128,6 +148,7 @@ impl RightTab {
                 (ic::MONITOR, "Rétro"),
                 (ic::CUBE, "3D"),
                 (ic::LIGHTNING, "Strobo"),
+                (ic::PULSE, "LFO"),
             ],
             RightTab::Visuals => &[
                 (ic::SPIRAL, "Motif"),
@@ -138,6 +159,8 @@ impl RightTab {
                 (ic::LIGHTNING, "Destruction"),
                 (ic::SPEEDOMETER, "Route"),
                 (ic::EYE, "Visage"),
+                (ic::ATOM, "Shader"),
+                (ic::FADERS, "Réglages du shader"),
             ],
             RightTab::Shape => &[
                 (ic::FRAME_CORNERS, "Cadrage"),
@@ -148,6 +171,12 @@ impl RightTab {
             RightTab::Leds => &[(ic::CUBE, "Scène"), (ic::LIGHTBULB, "LEDs"), (ic::WIFI_HIGH, "Contrôleurs"), (ic::PLAY, "Sortie")],
             RightTab::Dmx => &[(ic::LIGHTNING, "Appareils"), (ic::WIFI_HIGH, "Sortie")],
             RightTab::Laser => &[(ic::PENCIL_SIMPLE, "ILDA (formes)"), (ic::SQUARES_FOUR, "DMX (motifs)")],
+            RightTab::Camera => &[
+                (ic::WEBCAM, "Caméra"),
+                (ic::FRAME_CORNERS, "Calage"),
+                (ic::MAGIC_WAND, "Détection"),
+                (ic::PALETTE, "Couleurs"),
+            ],
             RightTab::Photo | RightTab::Mix | RightTab::Midi | RightTab::Sketch | RightTab::Layout => &[],
         }
     }
@@ -156,6 +185,23 @@ impl RightTab {
 /// Onglet horizontal affiché dans l'onglet latéral courant.
 #[derive(Clone, Copy)]
 struct Section(usize);
+
+/// Qualité automatique des visuels, valeurs d'origine : part de la durée d'une image qui leur
+/// est laissée, et définition minimale (part de la définition de la sortie).
+const GEN_SHARE: f32 = 0.6;
+const GEN_MIN_SCALE: f32 = 0.25;
+
+impl RightTab {
+    /// Ordre d'affichage des sections (leurs numéros ne changent pas : les shaders, ajoutés en
+    /// dernier, sont montrés juste après « Motif »).
+    fn section_order(self) -> Vec<usize> {
+        let n = self.sections().len();
+        match self {
+            RightTab::Visuals => [0, 8, 9].into_iter().chain(1..8).collect(),
+            _ => (0..n).collect(),
+        }
+    }
+}
 
 impl Section {
     /// N'affiche `add` que si la section `n` est l'onglet choisi.
@@ -208,6 +254,8 @@ pub struct OzApp {
     net: NetRuntime,
     /// Dessin depuis un iPad ou un téléphone.
     sketch: SketchRuntime,
+    /// Mapping par caméra.
+    camera: CameraRuntime,
 
     blackout: bool,
     blackout_level: f32,
@@ -261,6 +309,31 @@ pub struct OzApp {
     start: Instant,
     fps: f32,
     cpu: Arc<Mutex<CpuStats>>,
+    /// Qualité des visuels générés ; en automatique : part de la définition (0..1), temps
+    /// depuis le dernier changement, délai avant de pouvoir remonter.
+    gen_quality: crate::generator::GenQuality,
+    gen_auto: f32,
+    gen_auto_timer: f32,
+    gen_auto_hold: f32,
+    /// Cadence de l'écran, estimée : la plus haute tenue récemment (images par seconde).
+    fps_top: f32,
+    /// Coût déjà mesuré des visuels (motifs de départ et d'arrivée → ms par million de pixels) :
+    /// un visuel lourd qu'on relance démarre tout de suite à la bonne définition.
+    gen_costs: Vec<((Pattern, Pattern), f32)>,
+    /// Visuels et shaders favoris (réglage de la machine), et liste de gauche dépliée sur tous
+    /// les visuels fournis.
+    gen_favorites: Vec<Pattern>,
+    gen_show_all: bool,
+    /// Réaction au rythme affichée dans l'onglet : 0 les temps, puis kick, médiums, aigus.
+    react_slot: usize,
+    /// Barres du spectre de l'égaliseur (retombée adoucie d'une image à l'autre).
+    eq_bars: Vec<f32>,
+    /// Fenêtre des paramètres ouverte ; qualité automatique : part de la durée d'une image
+    /// laissée aux visuels générés, et définition minimale qu'ils gardent.
+    settings_open: bool,
+    gen_share: f32,
+    gen_min_scale: f32,
+    isf: isf_ui::IsfUi,
 }
 
 impl OzApp {
@@ -319,6 +392,7 @@ impl OzApp {
             laser: LaserRuntime::default(),
             net: NetRuntime::default(),
             sketch: SketchRuntime::default(),
+            camera: CameraRuntime::default(),
             midi_setup: crate::midi::MidiSetup::default(),
             blackout: false,
             blackout_level: 0.0,
@@ -356,7 +430,45 @@ impl OzApp {
             start: Instant::now(),
             fps: 0.0,
             cpu: cpu::spawn_monitor(),
+            gen_quality: Default::default(),
+            gen_auto: 1.0,
+            gen_auto_timer: 0.0,
+            gen_auto_hold: 0.0,
+            fps_top: 60.0,
+            gen_costs: Vec::new(),
+            gen_favorites: Vec::new(),
+            gen_show_all: false,
+            react_slot: 0,
+            eq_bars: Vec::new(),
+            settings_open: false,
+            gen_share: GEN_SHARE,
+            gen_min_scale: GEN_MIN_SCALE,
+            isf: Default::default(),
         };
+        crate::isf::refresh(std::time::Duration::ZERO);
+        // OZ_VISUALS_TAB=n : ouvre l'onglet Visuels sur sa section n (essais de l'interface).
+        if let Some(n) = std::env::var("OZ_VISUALS_TAB").ok().and_then(|v| v.parse::<usize>().ok()) {
+            app.right_tab = RightTab::Visuals;
+            app.sub_tab[RightTab::Visuals as usize] = n.min(RightTab::Visuals.sections().len() - 1);
+        }
+        // OZ_ISF_CHECK=1 : compile tous les shaders ISF installés, affiche le bilan et quitte
+        // (diagnostic d'une collection sur cette carte graphique).
+        if std::env::var_os("OZ_ISF_CHECK").is_some()
+            && let (Some(gl), Some(r)) = (cc.gl.as_ref(), &app.renderer)
+        {
+            let report = r.lock().unwrap().isf_check_all(gl);
+            let bad = report.iter().filter(|(_, e, _)| e.is_some()).count();
+            let black = report.iter().filter(|(_, _, b)| *b).count();
+            for (name, e, dark) in &report {
+                if let Some(e) = e {
+                    println!("ÉCHEC {name} : {}", e.lines().take(3).collect::<Vec<_>>().join(" | "));
+                } else if *dark {
+                    println!("NOIR {name}");
+                }
+            }
+            println!("ISF : {} shaders, {} en échec, {} restent noirs", report.len(), bad, black);
+            std::process::exit(0);
+        }
 
         // Restaure la session précédente.
         let session: Session = cc
@@ -374,8 +486,23 @@ impl OzApp {
             app.rhythm.tempo.bpm = bpm;
         }
         app.rhythm.band = session.rhythm_band;
+        app.rhythm.eq = session.rhythm_eq;
         app.midi_setup = session.midi.clone();
         app.led.live = session.leds_live;
+        app.gen_quality = session.gen_quality;
+        app.gen_favorites = session.gen_favorites.clone();
+        if session.video_max_height > 0 {
+            video::set_output_max(session.video_max_height);
+        }
+        if session.gen_share > 0.0 {
+            app.gen_share = session.gen_share.clamp(0.2, 0.95);
+        }
+        if session.gen_min_scale > 0.0 {
+            app.gen_min_scale = session.gen_min_scale.clamp(0.1, 1.0);
+        }
+        if let Some(repos) = &session.isf_repos {
+            app.isf.repos = repos.clone();
+        }
         app.led.dmx_live = session.dmx_live;
         app.net.settings = session.net.clone();
         if session.rhythm_source != rhythm::Source::Off {
@@ -435,7 +562,9 @@ impl eframe::App for OzApp {
         self.net_tick(&ctx);
         self.media_folders_tick(&ctx);
         self.chem_persist_tick();
+        self.settings_window(&ctx);
         self.sketch_tick(&ctx);
+        self.camera_tick(&ctx);
         if self.cutout.is_none() {
             self.drone_keys(&ctx);
             self.scene_shortcuts(&ctx);
@@ -572,9 +701,16 @@ impl eframe::App for OzApp {
             output_screen: self.output_screen.clone(),
             rhythm_source: self.rhythm.source.clone(),
             rhythm_band: self.rhythm.band,
+            rhythm_eq: self.rhythm.eq,
             bpm: Some(self.rhythm.tempo.bpm),
             midi: self.midi_setup.clone(),
             leds_live: self.led.live,
+            gen_quality: self.gen_quality,
+            isf_repos: Some(self.isf.repos.clone()),
+            gen_favorites: self.gen_favorites.clone(),
+            video_max_height: video::output_max().1,
+            gen_share: self.gen_share,
+            gen_min_scale: self.gen_min_scale,
             dmx_live: self.led.dmx_live,
             net: self.net.settings.clone(),
         };

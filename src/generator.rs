@@ -50,6 +50,8 @@ pub enum Pattern {
     Face,
     // Bassin de liquides rempli depuis l'iPad (voir `chem`)
     Chemistry,
+    /// Shader ISF de la communauté (identifiant : voir `isf::id_of`).
+    Isf(u32),
 }
 
 impl Pattern {
@@ -112,6 +114,7 @@ impl Pattern {
             Pattern::Galaxy | Pattern::Hyperspace | Pattern::Rays => 3,
             Pattern::Synthwave | Pattern::Maze | Pattern::Hive => 4,
             Pattern::Paint | Pattern::Road | Pattern::TimeWarp | Pattern::Face | Pattern::Chemistry => 5,
+            Pattern::Isf(_) => 6,
         }
     }
 
@@ -162,6 +165,7 @@ impl Pattern {
             Pattern::TimeWarp => "Voyage temporel",
             Pattern::Face => "Visage qui parle",
             Pattern::Chemistry => "Chimie (iPad)",
+            Pattern::Isf(id) => crate::isf::name(id),
         }
     }
 
@@ -220,6 +224,7 @@ impl Pattern {
                  huile, essence, peintures, savon, alcool ; on touille au doigt, et le liquide coule ou \
                  s'agite quand on penche ou secoue l'iPad"
             }
+            Pattern::Isf(_) => "Shader de la communauté (Visuels › Shader)",
         }
     }
 }
@@ -332,6 +337,57 @@ impl Default for Generator {
     }
 }
 
+/// Qualité d'image des visuels générés : part de la définition de la surface projetée à
+/// laquelle ils sont calculés (réglage de la machine, pas du projet).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum GenQuality {
+    /// Pleine définition tant que l'image reste fluide, réduite sinon.
+    #[default]
+    Auto,
+    Fast,
+    Balanced,
+    Sharp,
+    /// Calculé plus grand que l'affichage puis réduit : contours lissés.
+    Smooth,
+}
+
+impl GenQuality {
+    pub const ALL: [GenQuality; 5] = [GenQuality::Auto, GenQuality::Fast, GenQuality::Balanced, GenQuality::Sharp, GenQuality::Smooth];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GenQuality::Auto => "Automatique",
+            GenQuality::Fast => "Rapide (½)",
+            GenQuality::Balanced => "Équilibrée (¾)",
+            GenQuality::Sharp => "Nette (1:1)",
+            GenQuality::Smooth => "Lissée (×1,5)",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            GenQuality::Auto => "Pleine définition de la sortie tant que l'image reste fluide ; réduite toute seule si la machine peine",
+            GenQuality::Fast => "Moitié de la définition de la sortie : pour les machines modestes",
+            GenQuality::Balanced => "Trois quarts de la définition de la sortie",
+            GenQuality::Sharp => "Un pixel calculé par pixel projeté",
+            GenQuality::Smooth => "Calculé une fois et demie plus grand puis réduit : contours lissés, pour les cartes graphiques puissantes",
+        }
+    }
+
+    /// Part de la définition affichée à calculer. `auto` : part du mode automatique (0..1) ;
+    /// `heavy` : visuel coûteux (lancer de rayons), calculé un cran en dessous.
+    pub fn scale(self, auto: f32, heavy: bool) -> f32 {
+        let (normal, slow) = match self {
+            GenQuality::Auto => (auto, auto * 0.75),
+            GenQuality::Fast => (0.5, 0.4),
+            GenQuality::Balanced => (0.75, 0.55),
+            GenQuality::Sharp => (1.0, 0.8),
+            GenQuality::Smooth => (1.5, 1.0),
+        };
+        if heavy { slow } else { normal }
+    }
+}
+
 impl Generator {
     pub fn is_active(&self) -> bool {
         self.pattern != Pattern::Off
@@ -341,6 +397,21 @@ impl Generator {
 impl Pattern {
     /// Visuels 3D (lancer de rayons), calculés en plus basse définition.
     pub fn is_3d(self) -> bool {
-        (Pattern::Mandelbulb as i32..=Pattern::Rings as i32).contains(&(self as i32))
+        (Pattern::Mandelbulb.index()..=Pattern::Rings.index()).contains(&self.index())
+    }
+
+    /// Numéro du motif envoyé au shader (les shaders ISF partagent le dernier).
+    pub fn index(self) -> i32 {
+        match self {
+            Pattern::Isf(_) => Self::ALL.len() as i32,
+            p => Self::ALL.iter().position(|q| *q == p).unwrap_or(0) as i32,
+        }
+    }
+
+    pub fn isf(self) -> Option<u32> {
+        match self {
+            Pattern::Isf(id) => Some(id),
+            _ => None,
+        }
     }
 }

@@ -166,7 +166,13 @@ impl OzApp {
     pub(super) fn has_content(&self, i: usize) -> bool {
         let rt = &self.layers[i];
         // Calque du dessin : le dessin remplace sa vidéo.
-        let picture = if self.project.layers[i].sketch { self.sketch.server.is_some() } else { rt.active().is_some() };
+        let picture = if self.project.layers[i].camera {
+            self.camera.has_picture()
+        } else if self.project.layers[i].sketch {
+            self.sketch.server.is_some()
+        } else {
+            rt.active().is_some()
+        };
         picture || rt.gen_shown.0 != Pattern::Off || rt.gen_from.0 != Pattern::Off
     }
 
@@ -400,7 +406,7 @@ impl OzApp {
                                     });
                                     let open_id = egui::Id::unique(("group_fx_open", gid));
                                     if ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false) {
-                                        group_fx_ui(ui, &mut g.fx, gid);
+                                        group_fx_ui(ui, &mut g.fx, gid, false);
                                     }
                                 });
                             // Jouer la colonne pour les calques du groupe seulement.
@@ -629,6 +635,17 @@ impl OzApp {
                 if clicked_in_row && action.is_none() {
                     action = Some((i, "select"));
                 }
+                // Média, visuel ou shader glissé sur la ligne (hors d'une case) : envoyé sur ce calque.
+                let over_row = ui.ctx().pointer_interact_pos().is_some_and(|p| row.rect.contains(p) && ui.clip_rect().contains(p));
+                if over_row && egui::DragAndDrop::has_payload_of_type::<MediaDrag>(ui.ctx()) {
+                    ui.painter().rect_stroke(row.rect, 4.0, Stroke::new(1.5, WARN), egui::StrokeKind::Inside);
+                    if cell_action.is_none()
+                        && ui.input(|inp| inp.pointer.any_released())
+                        && let Some(m) = egui::DragAndDrop::take_payload::<MediaDrag>(ui.ctx())
+                    {
+                        cell_action = Some(CellAction::Launch(i, (*m).clone()));
+                    }
+                }
             }
         });
         self.grid_offset = new_offset;
@@ -653,6 +670,10 @@ impl OzApp {
             Some(CellAction::Column(k)) => self.play_column(&ctx, k),
             Some(CellAction::AddColumn) => self.project.columns += 1,
             Some(CellAction::Drop(i, k, media)) => self.drop_media_in_cell(&ctx, i, k, media),
+            Some(CellAction::Launch(i, media)) => {
+                self.selected = i;
+                self.launch_any(&ctx, i, &media);
+            }
             None => {}
         }
         let toggle_pick = ui.input(|inp| inp.modifiers.command || inp.modifiers.shift);
@@ -788,8 +809,9 @@ impl OzApp {
     }
 }
 
-/// Réglages de l'effet d'un groupe (sous son en-tête).
-fn group_fx_ui(ui: &mut egui::Ui, fx: &mut crate::group_fx::GroupEffect, gid: u32) {
+/// Réglages de l'effet d'un groupe (sous son en-tête), ou de l'animation des éléments vus par
+/// la caméra (`elements` : ils sont parcourus de gauche à droite, sans teinte à doser).
+pub(super) fn group_fx_ui(ui: &mut egui::Ui, fx: &mut crate::group_fx::GroupEffect, gid: u32, elements: bool) {
     use crate::group_fx::{GroupFx, GroupPalette};
     ui.horizontal_wrapped(|ui| {
         for k in GroupFx::ALL {
@@ -803,8 +825,13 @@ fn group_fx_ui(ui: &mut egui::Ui, fx: &mut crate::group_fx::GroupEffect, gid: u3
         if fx.kind != GroupFx::Meter {
             ui.label(egui::RichText::new("Vitesse").small().color(TEXT_WEAK));
             let suffix = if fx.sync { " pas/temps" } else { " pas/s" };
-            ui.add(egui::DragValue::new(&mut fx.speed).range(0.05..=16.0).speed(0.02).max_decimals(2).suffix(suffix))
-                .on_hover_text("Nombre de calques qui passent par temps de musique (au tempo) ou par seconde");
+            ui.add(egui::DragValue::new(&mut fx.speed).range(0.05..=16.0).speed(0.02).max_decimals(2).suffix(suffix)).on_hover_text(
+                if elements {
+                    "Nombre d'éléments qui passent par temps de musique (au tempo) ou par seconde"
+                } else {
+                    "Nombre de calques qui passent par temps de musique (au tempo) ou par seconde"
+                },
+            );
             ui.toggle_value(&mut fx.sync, egui::RichText::new(with_icon(ic::LIGHTNING, "Au tempo")).small())
                 .on_hover_text("Calé sur le tempo (tapé ou détecté), sinon à vitesse fixe");
             for (v, l) in [(0.25, "¼"), (0.5, "½"), (1.0, "1"), (2.0, "2"), (4.0, "4")] {
@@ -813,9 +840,14 @@ fn group_fx_ui(ui: &mut egui::Ui, fx: &mut crate::group_fx::GroupEffect, gid: u3
                 }
             }
             ui.separator();
-            let dir = if fx.upward { "↑ vers le haut" } else { "↓ vers le bas" };
-            ui.toggle_value(&mut fx.upward, egui::RichText::new(dir).small())
-                .on_hover_text("Sens de passage dans la liste des calques");
+            if elements {
+                let dir = if fx.upward { "← vers la gauche" } else { "→ vers la droite" };
+                ui.toggle_value(&mut fx.upward, egui::RichText::new(dir).small()).on_hover_text("Sens de passage d'un élément à l'autre");
+            } else {
+                let dir = if fx.upward { "↑ vers le haut" } else { "↓ vers le bas" };
+                ui.toggle_value(&mut fx.upward, egui::RichText::new(dir).small())
+                    .on_hover_text("Sens de passage dans la liste des calques");
+            }
         } else {
             ui.label(egui::RichText::new("Suit le volume du rythme (onglet Rythme : entrée audio)").small().color(TEXT_WEAK));
         }
@@ -829,8 +861,10 @@ fn group_fx_ui(ui: &mut egui::Ui, fx: &mut crate::group_fx::GroupEffect, gid: u3
                     ui.selectable_value(&mut fx.palette, p, p.name());
                 }
             });
-        ui.label(egui::RichText::new("Couleur").small().color(TEXT_WEAK));
-        ui.add(egui::Slider::new(&mut fx.tint, 0.0..=1.0).show_value(false)).on_hover_text("Force de la couleur posée sur chaque calque");
+        if !elements {
+            ui.label(egui::RichText::new("Couleur").small().color(TEXT_WEAK));
+            ui.add(egui::Slider::new(&mut fx.tint, 0.0..=1.0).show_value(false)).on_hover_text("Force de la couleur posée sur chaque calque");
+        }
         ui.label(egui::RichText::new("Traînée").small().color(TEXT_WEAK));
         ui.add(egui::Slider::new(&mut fx.trail, 0.0..=1.0).show_value(false)).on_hover_text("Les calques qui s'éteignent le font plus ou moins lentement");
         ui.label(egui::RichText::new("Éteints").small().color(TEXT_WEAK));

@@ -68,6 +68,13 @@ impl OzApp {
                     }
                     self.record_widget(ui);
                     self.net_widget(ui);
+                    if ui
+                        .selectable_label(self.settings_open, with_icon(ic::GEAR, "Paramètres"))
+                        .on_hover_text("Paramètres vidéo de cette machine : définition des vidéos, qualité et fluidité des visuels")
+                        .clicked()
+                    {
+                        self.settings_open = !self.settings_open;
+                    }
                     ui.separator();
                     let bo = ui
                         .toggle_value(&mut self.blackout, with_icon(ic::MOON, "Blackout"))
@@ -317,89 +324,119 @@ impl OzApp {
         self.cue_ui(ui);
     }
 
-    /// Visuels générés, présentés comme des médias : envoyer sur un calque, glisser vers une case.
+    /// Visuels générés, présentés comme des médias : les favoris (visuels fournis et shaders),
+    /// ou tous les visuels fournis. Clic : envoyer sur le calque ; à glisser vers un calque ou
+    /// une case. Un visuel ou un shader glissé ici depuis l'onglet Visuels devient un favori.
     pub(super) fn generated_media_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        let top = ui.cursor().top();
         theme::section(ui, ic::SUN, "Visuels générés");
-        ui.label(
-            egui::RichText::new("Clic : envoyer sur le calque · glisser vers une case du tableau")
-                .small()
-                .color(TEXT_WEAK),
-        );
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.gen_show_all, false, with_icon(ic::HEART, "Favoris"))
+                .on_hover_text("Vos visuels et shaders favoris");
+            ui.selectable_value(&mut self.gen_show_all, true, "Tous").on_hover_text("Tous les visuels fournis avec l'app");
+        });
         let palette = self.project.layers[self.sel()].generator.palette;
         let size = Vec2::new(70.0, 40.0);
         let mut launch = None;
-        egui::ScrollArea::vertical().id_salt("generated").max_height(150.0).auto_shrink([false, true]).show(ui, |ui| {
-            for (title, patterns) in Pattern::by_family() {
-            family_title(ui, title);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::splat(4.0);
-                let has_chem = patterns.contains(&Pattern::Chemistry);
-                for p in patterns {
-                    // Calques qui affichent ce motif.
-                    let on_layers: Vec<String> = self
-                        .project
-                        .layers
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, l)| l.generator.pattern == p)
-                        .map(|(k, _)| format!("C{}", k + 1))
-                        .collect();
-                    let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
-                    let painter = ui.painter();
-                    paint_pattern_swatch(painter, rect, p, palette);
-                    let band = Rect::from_min_max(egui::pos2(rect.min.x, rect.max.y - 14.0), rect.max);
-                    painter.rect_filled(band, 0.0, Color32::from_black_alpha(170));
-                    let short: String =
-                        if p.label().chars().count() > 12 { p.label().chars().take(11).chain(['…']).collect() } else { p.label().to_owned() };
-                    painter.text(band.left_center() + Vec2::new(3.0, 0.0), egui::Align2::LEFT_CENTER, short, egui::FontId::proportional(10.0), TEXT);
-                    let stroke = if !on_layers.is_empty() {
-                        Stroke::new(2.0, ACCENT)
-                    } else if resp.hovered() {
-                        Stroke::new(1.0, TEXT)
-                    } else {
-                        Stroke::new(1.0, theme::BORDER)
-                    };
-                    painter.rect_stroke(rect, 4.0, stroke, egui::StrokeKind::Inside);
-                    let mut hover = format!("{}\n{}", p.label(), p.description());
-                    if !on_layers.is_empty() {
-                        hover.push_str(&format!("\nSur : {}", on_layers.join(" ")));
-                    }
-                    let resp = resp.on_hover_text(hover);
-                    if resp.drag_started() {
-                        egui::DragAndDrop::set_payload(&ctx, MediaDrag::Pattern(p));
-                    }
-                    if resp.clicked() {
-                        launch = Some(MediaDrag::Pattern(p));
-                    }
-                }
-                // Avec la chimie de l'iPad : son dessin, à poser aussi sur une case.
-                if has_chem {
-                    let on_layers: Vec<String> =
-                        self.project.layers.iter().enumerate().filter(|(_, l)| l.sketch).map(|(k, _)| format!("C{}", k + 1)).collect();
-                    let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
-                    let painter = ui.painter();
-                    paint_drawing_swatch(painter, rect);
-                    let band = Rect::from_min_max(egui::pos2(rect.min.x, rect.max.y - 14.0), rect.max);
-                    painter.rect_filled(band, 0.0, Color32::from_black_alpha(170));
-                    painter.text(band.left_center() + Vec2::new(3.0, 0.0), egui::Align2::LEFT_CENTER, DRAWING_NAME, egui::FontId::proportional(10.0), TEXT);
-                    let stroke = if !on_layers.is_empty() { Stroke::new(2.0, ACCENT) } else if resp.hovered() { Stroke::new(1.0, TEXT) } else { Stroke::new(1.0, theme::BORDER) };
-                    painter.rect_stroke(rect, 4.0, stroke, egui::StrokeKind::Inside);
-                    let mut hover = format!("{DRAWING_NAME}\nLe dessin fait sur l'iPad (traits et photos posées dedans), en direct. À glisser sur une case du tableau.");
-                    if !on_layers.is_empty() {
-                        hover.push_str(&format!("\nSur : {}", on_layers.join(" ")));
-                    }
-                    let resp = resp.on_hover_text(hover);
-                    if resp.drag_started() {
-                        egui::DragAndDrop::set_payload(&ctx, MediaDrag::Drawing);
-                    }
-                    if resp.clicked() {
-                        launch = Some(MediaDrag::Drawing);
-                    }
+        let mut favorite = None;
+        let on_layers = |p: Pattern| -> Vec<String> {
+            self.project.layers.iter().enumerate().filter(|(_, l)| l.generator.pattern == p).map(|(k, _)| format!("C{}", k + 1)).collect()
+        };
+        let favorites = &self.gen_favorites;
+        let mut tile = |ui: &mut egui::Ui, p: Pattern| {
+            let fav = favorites.contains(&p);
+            let resp = pattern_tile(ui, size, p, palette, &on_layers(p));
+            if resp.drag_started() {
+                egui::DragAndDrop::set_payload(&ctx, MediaDrag::Pattern(p));
+            }
+            if resp.clicked() {
+                launch = Some(MediaDrag::Pattern(p));
+            }
+            resp.context_menu(|ui| {
+                if ui.button(with_icon(ic::HEART, if fav { "Retirer des favoris" } else { "Ajouter aux favoris" })).clicked() {
+                    favorite = Some(p);
+                    ui.close();
                 }
             });
+        };
+        let mut drawing = false;
+        egui::ScrollArea::vertical().id_salt("generated").max_height(150.0).auto_shrink([false, true]).show(ui, |ui| {
+            if !self.gen_show_all {
+                if favorites.is_empty() {
+                    ui.label(
+                        egui::RichText::new(
+                            "Aucun favori. Glissez ici un visuel ou un shader depuis l'onglet Visuels (ou clic droit, ou le cœur des shaders).",
+                        )
+                        .small()
+                        .color(TEXT_WEAK),
+                    );
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+                    for p in favorites.iter().copied() {
+                        tile(ui, p);
+                    }
+                });
+                return;
+            }
+            for (title, patterns) in Pattern::by_family() {
+                family_title(ui, title);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+                    let has_chem = patterns.contains(&Pattern::Chemistry);
+                    for p in patterns {
+                        tile(ui, p);
+                    }
+                    // Avec la chimie de l'iPad : son dessin, à poser aussi sur une case.
+                    if has_chem {
+                        let on_layers: Vec<String> =
+                            self.project.layers.iter().enumerate().filter(|(_, l)| l.sketch).map(|(k, _)| format!("C{}", k + 1)).collect();
+                        let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+                        let painter = ui.painter();
+                        paint_drawing_swatch(painter, rect);
+                        let band = Rect::from_min_max(egui::pos2(rect.min.x, rect.max.y - 14.0), rect.max);
+                        painter.rect_filled(band, 0.0, Color32::from_black_alpha(170));
+                        painter.text(band.left_center() + Vec2::new(3.0, 0.0), egui::Align2::LEFT_CENTER, DRAWING_NAME, egui::FontId::proportional(10.0), TEXT);
+                        let stroke = if !on_layers.is_empty() { Stroke::new(2.0, ACCENT) } else if resp.hovered() { Stroke::new(1.0, TEXT) } else { Stroke::new(1.0, theme::BORDER) };
+                        painter.rect_stroke(rect, 4.0, stroke, egui::StrokeKind::Inside);
+                        let mut hover = format!("{DRAWING_NAME}\nLe dessin fait sur l'iPad (traits et photos posées dedans), en direct. À glisser sur une case du tableau.");
+                        if !on_layers.is_empty() {
+                            hover.push_str(&format!("\nSur : {}", on_layers.join(" ")));
+                        }
+                        let resp = resp.on_hover_text(hover);
+                        if resp.drag_started() {
+                            egui::DragAndDrop::set_payload(&ctx, MediaDrag::Drawing);
+                        }
+                        if resp.clicked() {
+                            drawing = true;
+                        }
+                    }
+                });
             }
         });
+        if drawing {
+            launch = Some(MediaDrag::Drawing);
+        }
+        // Visuel ou shader glissé sur cette partie : il devient un favori.
+        let zone = Rect::from_min_max(egui::pos2(ui.min_rect().left(), top), egui::pos2(ui.min_rect().right(), ui.cursor().top().max(top + 60.0)));
+        let dragged = egui::DragAndDrop::payload::<MediaDrag>(&ctx).and_then(|m| match &*m {
+            MediaDrag::Pattern(p) if !self.gen_favorites.contains(p) => Some(*p),
+            _ => None,
+        });
+        if let Some(p) = dragged
+            && ctx.pointer_interact_pos().is_some_and(|pos| zone.contains(pos))
+        {
+            ui.painter().rect_stroke(zone, 6.0, Stroke::new(2.0, WARN), egui::StrokeKind::Inside);
+            ui.painter().text(zone.right_top() + Vec2::new(-6.0, 6.0), egui::Align2::RIGHT_TOP, with_icon(ic::HEART, "Ajouter aux favoris"), egui::FontId::proportional(11.0), WARN);
+            if ui.input(|inp| inp.pointer.any_released()) {
+                egui::DragAndDrop::clear_payload(&ctx);
+                favorite = Some(p);
+            }
+        }
+        if let Some(p) = favorite {
+            self.toggle_favorite(p);
+        }
         if let Some(m) = launch {
             let sel = self.sel();
             self.launch_any(&ctx, sel, &m);
@@ -511,6 +548,7 @@ impl OzApp {
                     (RightTab::Effects, ic::SPARKLE, "Effets"),
                     (RightTab::Visuals, ic::SUN, "Visuels"),
                     (RightTab::Sketch, ic::PENCIL_SIMPLE, "Dessin"),
+                    (RightTab::Camera, ic::VIDEO_CAMERA, "Caméra"),
                     (RightTab::Photo, ic::IMAGE, "Photo"),
                     (RightTab::Shape, ic::POLYGON, "Forme"),
                     (RightTab::Layout, ic::PROJECTOR_SCREEN, "Dispo."),
@@ -556,7 +594,8 @@ impl OzApp {
             *current = (*current).min(sections.len() - 1);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                for (k, (icon, name)) in sections.iter().enumerate() {
+                for k in self.right_tab.section_order() {
+                    let (icon, name) = &sections[k];
                     let text = egui::RichText::new(with_icon(icon, name)).size(13.0);
                     let text = if *current == k { text.strong().color(TEXT) } else { text.color(TEXT_WEAK) };
                     if ui.selectable_label(*current == k, text).clicked() {
@@ -577,7 +616,10 @@ impl OzApp {
         // Barre de défilement à côté du contenu (pas par-dessus) : les boutons alignés à droite
         // restent cliquables.
         ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-        egui::ScrollArea::both()
+        // La bibliothèque de shaders a sa propre liste défilante, à la hauteur du panneau : pas
+        // de seconde barre autour d'elle.
+        let own_scroll = self.right_tab == RightTab::Visuals && self.sub_tab[RightTab::Visuals as usize] == 8;
+        egui::ScrollArea::new([true, !own_scroll])
             .id_salt("right")
             .auto_shrink([false, false])
             .show(ui, |ui| match self.right_tab {
@@ -593,6 +635,7 @@ impl OzApp {
                 RightTab::Midi => self.midi_ui(ui),
                 RightTab::Sketch => self.sketch_ui(ui),
                 RightTab::Layout => self.layout_ui(ui),
+                RightTab::Camera => self.camera_ui(ui),
             });
         // Un effet vient d'être choisi sur un calque qui ne se voit pas : on le signale.
         // (« Aucun » ne compte pas : retirer les effets d'un calque caché n'a rien d'étonnant.)

@@ -11,17 +11,49 @@ pub(super) struct FaceCalib {
     points: Vec<[f32; 2]>,
 }
 
+/// Étiquette d'un visuel : clic pour le choisir (renvoie vrai), à glisser vers un calque, une
+/// case ou les favoris ; clic droit pour le mettre en favori (`toggle`).
+fn pattern_chip(ui: &mut egui::Ui, ctx: &egui::Context, selected: bool, p: Pattern, favorite: bool, toggle: &mut Option<Pattern>) -> bool {
+    let text = if favorite { with_icon(ic::HEART, p.label()) } else { p.label().to_owned() };
+    let resp = ui.selectable_label(selected, text).interact(Sense::click_and_drag()).on_hover_text(p.description());
+    if resp.drag_started() {
+        egui::DragAndDrop::set_payload(ctx, MediaDrag::Pattern(p));
+    }
+    resp.context_menu(|ui| {
+        let label = if favorite { "Retirer des favoris" } else { "Ajouter aux favoris" };
+        if ui.button(with_icon(ic::HEART, label)).clicked() {
+            *toggle = Some(p);
+            ui.close();
+        }
+    });
+    resp.clicked()
+}
+
 impl OzApp {
-    /// Onglet Rythme : source (son ou tempo) et réaction du calque sélectionné.
+    /// Ajoute le visuel aux favoris, ou l'en retire.
+    pub(super) fn toggle_favorite(&mut self, p: Pattern) {
+        if self.gen_favorites.contains(&p) {
+            self.gen_favorites.retain(|f| *f != p);
+        } else if p != Pattern::Off {
+            self.gen_favorites.push(p);
+        }
+    }
+
+    /// Onglet Visuels : motif, shader, couleurs et réglages du calque sélectionné.
     pub(super) fn generator_ui(&mut self, ui: &mut egui::Ui) {
         let sec = self.section();
         let sel = self.sel();
         let has_video = self.layers[sel].active().is_some();
         let timer = self.layers[sel].gen_timer;
         let mut next = false;
+        let mut open_isf = false;
+        self.isf_tick();
+        let ctx = ui.ctx().clone();
+        let favorites = self.gen_favorites.clone();
+        let mut favorite = None;
         let g = &mut self.project.layers[sel].generator;
         let d = crate::generator::Generator::default();
-        if sec.0 < 4
+        if (sec.0 < 4 || sec.0 >= 8)
             && reset_button(
                 ui,
                 "Arrêter le visuel",
@@ -47,14 +79,40 @@ impl OzApp {
                 family_title(ui, title);
                 ui.horizontal_wrapped(|ui| {
                     for p in patterns {
-                        let resp = ui.selectable_label(g.pattern == p, p.label()).on_hover_text(p.description());
-                        if resp.clicked() {
+                        if pattern_chip(ui, &ctx, g.pattern == p, p, favorites.contains(&p), &mut favorite) {
                             g.pattern = p;
                         }
                     }
                 });
             }
+            family_title(ui, "Shaders");
+            ui.horizontal_wrapped(|ui| {
+                // Le shader du calque, puis les favoris.
+                let current = g.pattern.isf().map(Pattern::Isf);
+                let shaders = current.into_iter().chain(favorites.iter().copied().filter(|p| p.isf().is_some() && Some(*p) != current));
+                for p in shaders {
+                    if pattern_chip(ui, &ctx, g.pattern == p, p, favorites.contains(&p), &mut favorite) {
+                        g.pattern = p;
+                    }
+                }
+                if ui
+                    .button(with_icon(ic::ATOM, "Tous les shaders…"))
+                    .on_hover_text("Visuels, filtres et transitions de la communauté : bibliothèque, dépôts en ligne")
+                    .clicked()
+                {
+                    open_isf = true;
+                }
+            });
+            ui.label(
+                egui::RichText::new("Glisser un visuel sur un calque, une case du tableau ou « Visuels générés » à gauche · clic droit : favori")
+                    .small()
+                    .color(TEXT_WEAK),
+            );
         });
+        if let Some(p) = favorite {
+            self.toggle_favorite(p);
+        }
+        let g = &mut self.project.layers[sel].generator;
         sec.show(ui, 1, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for p in Palette::ALL {
@@ -95,6 +153,32 @@ impl OzApp {
         });
         if next {
             self.generator_next(sel);
+        }
+        if open_isf {
+            self.sub_tab[RightTab::Visuals as usize] = 8;
+        }
+        if sec.0 == 2 {
+            self.lfo_ui(ui, LfoScope::Gen);
+            self.gen_quality_ui(ui);
+        }
+        if sec.0 == 8 {
+            self.isf_ui(ui);
+        }
+        if sec.0 == 9 {
+            match self.project.layers[sel].generator.pattern {
+                Pattern::Isf(id) => {
+                    ui.label(egui::RichText::new(with_icon(ic::ATOM, crate::isf::name(id))).strong().color(TEXT));
+                    self.isf_settings_ui(ui, id);
+                    self.lfo_ui(ui, LfoScope::Shader(id));
+                }
+                _ => {
+                    ui.label(
+                        egui::RichText::new("Ce calque n'affiche pas de shader : choisissez-en un dans l'onglet « Shader », ses réglages apparaîtront ici.")
+                            .small()
+                            .color(TEXT_WEAK),
+                    );
+                }
+            }
         }
         self.shape_fx_ui(ui);
         if sec.0 == 6 {

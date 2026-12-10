@@ -51,6 +51,14 @@ pub(super) struct LayerRuntime {
     pub(super) gen_next_secs: Option<f32>,
     /// Temps écoulé depuis le dernier changement automatique de motif.
     pub(super) gen_timer: f32,
+    /// Qualité automatique : part de la définition calculée d'après le temps mesuré sur la carte
+    /// graphique (rien tant qu'il n'est pas connu), délai avant le prochain changement, et
+    /// millions de pixels du visuel à pleine définition (0 : pas dessiné à la dernière image).
+    pub(super) gen_res: Option<f32>,
+    /// Part de la définition qu'il faudrait pour rester fluide (avant la définition minimale).
+    pub(super) gen_want: f32,
+    pub(super) gen_res_hold: f32,
+    pub(super) gen_full_mpx: f32,
     /// Taches de peinture : cadence des gouttes, et gouttes de l'image en cours.
     pub(super) paint: crate::paint::Spawner,
     pub(super) paint_draw: crate::paint::PaintDraw,

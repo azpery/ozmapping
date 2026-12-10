@@ -3,6 +3,8 @@
 
 mod app;
 mod automix;
+mod camera;
+mod camtrack;
 mod chem;
 mod chem_gpu;
 mod cpu;
@@ -14,8 +16,12 @@ mod face_mesh;
 mod generator;
 mod group_fx;
 mod icons;
+mod isf;
+mod isf_gpu;
+mod isf_store;
 mod laser;
 mod leds;
+mod lfo;
 mod mask;
 mod midi;
 mod net;

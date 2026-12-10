@@ -16,6 +16,31 @@ use anyhow::{Context as _, Result, bail};
 
 /// Taille maximale de décodage pour la sortie (les vidéos plus grandes sont réduites).
 pub const OUTPUT_MAX: (u32, u32) = (1920, 1080);
+/// Hauteurs proposées pour la définition maximale des vidéos (paramètres de l'app).
+pub const OUTPUT_HEIGHTS: [(u32, &str); 4] = [(720, "720p"), (1080, "1080p (Full HD)"), (1440, "1440p"), (2160, "2160p (4K)")];
+
+static OUTPUT_MAX_HEIGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(OUTPUT_MAX.1);
+
+/// Taille maximale de décodage choisie dans les paramètres (16:9, d'origine `OUTPUT_MAX`).
+pub fn output_max() -> (u32, u32) {
+    let h = OUTPUT_MAX_HEIGHT.load(std::sync::atomic::Ordering::Relaxed);
+    (h * 16 / 9, h)
+}
+
+/// Change la taille maximale de décodage : les vidéos et photos lancées ensuite la suivent.
+pub fn set_output_max(height: u32) {
+    let h = height.clamp(360, 4320);
+    if OUTPUT_MAX_HEIGHT.swap(h, std::sync::atomic::Ordering::Relaxed) != h {
+        // Les photos gardées en mémoire ont l'ancienne taille.
+        if let Some(cache) = STILLS.get() {
+            cache.lock().unwrap().clear();
+        }
+    }
+}
+
+/// Photos décodées récemment (voir `still`).
+static STILLS: OnceLock<Mutex<Vec<(PathBuf, Arc<Still>)>>> = OnceLock::new();
+
 /// Taille maximale de décodage pour la pré-visualisation.
 pub const PREVIEW_MAX: (u32, u32) = (640, 360);
 /// Lecture à l'envers : taille maximale (les morceaux sont gardés en mémoire) et durée d'un morceau.
@@ -63,7 +88,7 @@ pub fn is_still_image(path: &Path) -> bool {
         .is_some_and(|e| e != "gif" && crate::mask::IMAGE_EXTENSIONS.contains(&e.as_str()))
 }
 
-/// Photo décodée, réduite à `OUTPUT_MAX`, avec ses dimensions d'origine.
+/// Photo décodée, réduite à la taille maximale de décodage, avec ses dimensions d'origine.
 struct Still {
     image: image::RgbaImage,
     original: (u32, u32),
@@ -74,8 +99,7 @@ struct Still {
 /// sans attendre.
 fn still(path: &Path) -> Result<Arc<Still>> {
     const CACHE_LEN: usize = 16;
-    static CACHE: OnceLock<Mutex<Vec<(PathBuf, Arc<Still>)>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
+    let cache = STILLS.get_or_init(Default::default);
     {
         let mut c = cache.lock().unwrap();
         if let Some(k) = c.iter().position(|(p, _)| p == path) {
@@ -87,7 +111,7 @@ fn still(path: &Path) -> Result<Arc<Still>> {
     }
     let img = crate::cutout::load_image(path)?;
     let original = (img.width(), img.height());
-    let (w, h) = fit_size(original.0, original.1, OUTPUT_MAX);
+    let (w, h) = fit_size(original.0, original.1, output_max());
     let image = if (w, h) == original {
         img.into_rgba8()
     } else {

@@ -517,7 +517,7 @@ impl Cutout {
 }
 
 /// Seuil séparant au mieux deux populations (méthode d'Otsu), valeurs sur 0–255.
-fn otsu(values: &[f32]) -> f32 {
+pub(crate) fn otsu(values: &[f32]) -> f32 {
     let mut hist = [0u64; 256];
     for v in values {
         hist[v.clamp(0.0, 255.0) as usize] += 1;
@@ -544,7 +544,7 @@ fn otsu(values: &[f32]) -> f32 {
 }
 
 /// Enveloppe convexe (chaîne monotone d'Andrew), sens trigonométrique.
-fn convex_hull(mut pts: Vec<[i64; 2]>) -> Vec<[i64; 2]> {
+pub(crate) fn convex_hull(mut pts: Vec<[i64; 2]>) -> Vec<[i64; 2]> {
     pts.sort();
     pts.dedup();
     if pts.len() < 3 {
@@ -568,7 +568,7 @@ fn convex_hull(mut pts: Vec<[i64; 2]>) -> Vec<[i64; 2]> {
 }
 
 /// Quadrilatère d'aire maximale dont les sommets sont des sommets de l'enveloppe.
-fn largest_quad(hull: &[[i64; 2]]) -> [[i64; 2]; 4] {
+pub(crate) fn largest_quad(hull: &[[i64; 2]]) -> [[i64; 2]; 4] {
     // Enveloppe allégée (au plus ~40 sommets) : la recherche exhaustive reste rapide.
     let step = hull.len().div_ceil(40).max(1);
     let h: Vec<[i64; 2]> = hull.iter().step_by(step).copied().collect();
@@ -700,7 +700,7 @@ pub type Region = [usize; 4];
 
 /// Probabilité « sujet » (0–1) de chaque pixel de l'image `w`×`h`, en ne regardant que la
 /// zone `region` (0 en dehors).
-fn saliency(rgb: &[[u8; 3]], w: usize, h: usize, region: Region) -> Result<Vec<f32>> {
+pub(crate) fn saliency(rgb: &[[u8; 3]], w: usize, h: usize, region: Region) -> Result<Vec<f32>> {
     use tract_onnx::prelude::*;
     let n = MODEL_SIZE;
     let [rx0, ry0, rx1, ry1] = region;
@@ -841,7 +841,7 @@ fn kmeans(points: &[[f32; 3]], k: usize) -> Vec<[f32; 3]> {
 // ------------------------------------------------------------------ régions
 
 /// Régions connexes (4-voisinage) d'une valeur donnée : (pixels, touche le bord).
-fn regions(mask: &[bool], w: usize, h: usize, value: bool) -> Vec<(Vec<usize>, bool)> {
+pub(crate) fn regions(mask: &[bool], w: usize, h: usize, value: bool) -> Vec<(Vec<usize>, bool)> {
     let mut seen = vec![false; mask.len()];
     let mut out = Vec::new();
     for start in 0..mask.len() {
@@ -886,7 +886,7 @@ fn keep_main_regions(mask: &[bool], w: usize, h: usize, min_share: usize) -> Vec
 
 /// Bouche les zones de fond entièrement entourées par le sujet (toutes, ou seulement les
 /// plus petites que `max_area` pixels).
-fn fill_holes(mask: &mut [bool], w: usize, h: usize, max_area: Option<usize>) {
+pub(crate) fn fill_holes(mask: &mut [bool], w: usize, h: usize, max_area: Option<usize>) {
     for (pixels, border) in regions(mask, w, h, false) {
         if !border && max_area.is_none_or(|m| pixels.len() <= m) {
             for i in pixels {

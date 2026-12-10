@@ -41,6 +41,8 @@ struct MainView: View {
                     RoomPanel()
                 } else if model.tab == .live {
                     LivePanel()
+                } else if model.tab == .camera {
+                    CameraPanel(camera: model.camera)
                 } else if landscape {
                     HStack(spacing: 0) {
                         stage
@@ -153,7 +155,7 @@ struct SidePanel: View {
                 case .photos: PhotosPanel()
                 case .chem: ChemPanel()
                 case .media: MediaPanel()
-                case .live, .room: EmptyView()
+                case .live, .room, .camera: EmptyView()
                 }
             }
             .padding(.horizontal, 12)

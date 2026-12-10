@@ -178,6 +178,10 @@ impl OzApp {
             self.clear_effects();
         }
         self.presets_ui(ui);
+        if sec.0 == 8 {
+            self.lfo_ui(ui, LfoScope::Fx);
+            return;
+        }
 
         let i = self.sel();
         let fx = &mut self.project.layers[i].effects;

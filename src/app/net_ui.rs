@@ -413,7 +413,7 @@ impl OzApp {
                 match local {
                     Some(Some(local)) => {
                         if self.layers[i].active().map(|p| &p.path) != Some(&local) {
-                            let opts = video::PlayOptions::new(self.project.looping, video::OUTPUT_MAX);
+                            let opts = video::PlayOptions::new(self.project.looping, video::output_max());
                             self.launch_with(ctx, i, &local, opts, None, false);
                         }
                     }

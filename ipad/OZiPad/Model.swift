@@ -2,7 +2,7 @@ import Foundation
 import SwiftUI
 
 enum Tab: String, CaseIterable, Identifiable {
-    case draw, photos, chem, live, media, room
+    case draw, photos, chem, live, media, camera, room
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -11,6 +11,7 @@ enum Tab: String, CaseIterable, Identifiable {
         case .chem: return "Chimie"
         case .live: return "Live"
         case .media: return "Médias"
+        case .camera: return "Caméra"
         case .room: return "Salle 3D"
         }
     }
@@ -103,6 +104,8 @@ enum Opt {
 final class Model: ObservableObject {
     let link: Link
     let sensors = Sensors()
+    /// Caméra de l'iPad envoyée à l'ordinateur (mapping par caméra).
+    let camera: CameraSender
 
     /// Onglet choisi (le dernier utilisé au lancement).
     @Published var tab: Tab = Tab(rawValue: UserDefaults.standard.string(forKey: "tab") ?? "") ?? .draw {
@@ -147,6 +150,7 @@ final class Model: ObservableObject {
 
     init(url: URL) {
         link = Link(url: url)
+        camera = CameraSender(link: link)
         draw = Self.load("oz-dessin") ?? DrawTool()
         chem = Self.load("oz-chimie") ?? ChemTool()
         link.onConnect = { [weak self] in self?.chemSync() }
@@ -187,6 +191,7 @@ final class Model: ObservableObject {
 
     func stop() {
         link.stop()
+        camera.stop()
         sensors.stopAll()
         motionOn = false
         micOn = false

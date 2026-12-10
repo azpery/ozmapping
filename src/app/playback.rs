@@ -4,7 +4,7 @@ use super::*;
 
 impl OzApp {
     pub(super) fn launch_on(&mut self, ctx: &egui::Context, layer: usize, path: &Path) {
-        let opts = video::PlayOptions::new(self.project.looping, video::OUTPUT_MAX);
+        let opts = video::PlayOptions::new(self.project.looping, video::output_max());
         self.launch_with(ctx, layer, path, opts, None, true);
     }
 
@@ -81,7 +81,7 @@ impl OzApp {
             _ => {
                 let opts = video::PlayOptions {
                     looping: true,
-                    max_size: video::OUTPUT_MAX,
+                    max_size: video::output_max(),
                     start,
                     reverse: seg.reverse,
                     speed: seg.speed,
@@ -209,6 +209,8 @@ impl OzApp {
 
     pub(super) fn tick(&mut self, ctx: &egui::Context) {
         let dt = ctx.input(|i| i.stable_dt).min(0.1);
+        crate::isf::refresh(std::time::Duration::from_secs(3));
+        self.gen_auto_tick(dt);
         if dt > 0.0 {
             self.fps = self.fps * 0.95 + (1.0 / dt) * 0.05;
         }
@@ -227,7 +229,7 @@ impl OzApp {
         for ((rt, cfg), shown) in self.layers.iter_mut().zip(&mut self.project.layers).zip(shown) {
             // Calque qui ne se voit pas (masqué, lui ou son groupe, opacité nulle, ou remplacé par
             // le dessin) : sa vidéo n'est plus décodée, sa position continue d'avancer.
-            let hidden = !shown || cfg.sketch;
+            let hidden = !shown || cfg.sketch || cfg.camera;
             for p in rt.players() {
                 p.set_hidden(hidden);
             }
@@ -250,7 +252,13 @@ impl OzApp {
                     rt.fx_anim = None;
                 }
             }
-            rt.phases.advance(&cfg.effects, dt);
+            // Les LFO comptent aussi pour les vitesses (rotation auto, cycle de teinte…).
+            if cfg.lfos.is_empty() {
+                rt.phases.advance(&cfg.effects, dt);
+            } else {
+                let at = crate::lfo::Clock { time: self.start.elapsed().as_secs_f64(), beat: self.rhythm.beat_pos };
+                rt.phases.advance(&crate::lfo::apply_fx(&cfg.lfos, &cfg.effects, at), dt);
+            }
 
             // Générateur : animation, puis fondu si le motif ou la palette viennent de changer.
             let g = &cfg.generator;
@@ -359,7 +367,7 @@ impl OzApp {
                 rt.beat = rhythm::BeatState::default();
                 continue;
             }
-            rt.beat.step(&react, pulse.beat, dt);
+            rt.beat.step(&react, &pulse, dt);
             if pulse.beat && counts_beats {
                 if lead && auto_on && react.auto_beats > 0 {
                     rt.auto_beats += 1;
@@ -449,6 +457,109 @@ impl OzApp {
         react.enabled && n(react) > 0 && self.rhythm.active() && self.rhythm.source != rhythm::Source::Manual
     }
 
+    /// Qualité automatique des visuels générés. Chaque visuel est chronométré sur la carte
+    /// graphique : sa définition est choisie pour que l'ensemble tienne dans une part de la durée
+    /// d'une image (les visuels légers restent entiers, les lourds sont réduits d'autant qu'il
+    /// faut, tout de suite). En secours (carte sans chronomètre, lenteur venue d'ailleurs), la
+    /// définition baisse quand l'image n'est plus fluide et remonte prudemment.
+    fn gen_auto_tick(&mut self, dt: f32) {
+        let (share, min_scale) = (self.gen_share, self.gen_min_scale);
+        self.fps_top = (self.fps_top * 0.9995).max(self.fps).clamp(50.0, 165.0);
+        let active = self.project.layers.iter().any(|l| l.generator.is_active());
+        if self.gen_quality != crate::generator::GenQuality::Auto || !active || self.fps <= 1.0 {
+            self.gen_auto_timer = 0.0;
+            for rt in &mut self.layers {
+                rt.gen_res = None;
+                rt.gen_full_mpx = 0.0;
+            }
+            return;
+        }
+        // Coût à pleine définition de chaque visuel dessiné à la dernière image.
+        let mut full: Vec<(usize, f32)> = Vec::new();
+        if let Some(renderer) = &self.renderer {
+            let r = renderer.lock().unwrap();
+            for (i, rt) in self.layers.iter_mut().enumerate() {
+                let mpx = std::mem::take(&mut rt.gen_full_mpx);
+                if mpx <= 0.0 {
+                    continue;
+                }
+                let patterns = (rt.gen_from.0, rt.gen_shown.0);
+                let known = self.gen_costs.iter().position(|(p, _)| *p == patterns);
+                let per_mpx = match r.gen_cost(rt.uid).filter(|c| c.patterns == patterns && c.samples >= 2) {
+                    Some(c) => {
+                        match known {
+                            Some(k) => self.gen_costs[k].1 = c.ms_per_mpx,
+                            None => self.gen_costs.push((patterns, c.ms_per_mpx)),
+                        }
+                        c.ms_per_mpx
+                    }
+                    None => match known {
+                        Some(k) => self.gen_costs[k].1,
+                        // Pas encore mesuré : la définition actuelle est gardée.
+                        None => continue,
+                    },
+                };
+                full.push((i, per_mpx * mpx));
+            }
+        }
+        // Partage du temps : les moins chers d'abord, entiers s'ils tiennent dans leur part.
+        full.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let mut left = 1000.0 / self.fps_top * share * self.gen_auto * self.gen_auto;
+        let mut lowered = false;
+        // La définition minimale cède avant que l'image saccade : elle ne tient que tant que
+        // les visuels tiennent, à eux seuls, dans la durée d'une image de l'écran.
+        let floor_part = 1000.0 / self.fps_top.max(60.0) / full.len().max(1) as f32;
+        let mut floored = false;
+        for (n, (i, cost)) in full.iter().enumerate() {
+            let part = left / (full.len() - n) as f32;
+            let fluid = (part / cost.max(1e-3)).min(1.0).sqrt();
+            let floor = min_scale.min((floor_part / cost.max(1e-3)).sqrt());
+            floored |= floor > fluid;
+            let want = fluid.max(floor);
+            self.layers[*i].gen_want = fluid;
+            left -= cost.min(part);
+            let rt = &mut self.layers[*i];
+            let now = rt.gen_res.unwrap_or(1.0);
+            rt.gen_res_hold = (rt.gen_res_hold - dt).max(0.0);
+            // Baisse immédiate ; remontée seulement avec de la marge, et pas plus d'une par seconde.
+            if want < now * 0.93 {
+                rt.gen_res = Some(want);
+                rt.gen_res_hold = 1.0;
+                lowered = true;
+            } else if want > now * 1.12 && rt.gen_res_hold <= 0.0 {
+                rt.gen_res = Some((want * 0.97).min(1.0));
+                rt.gen_res_hold = 1.0;
+            } else if rt.gen_res.is_none() {
+                rt.gen_res = Some(now);
+            }
+        }
+        // OZ_GEN_COST=1 : coût et définition des visuels, une fois par seconde (essais).
+        if std::env::var_os("OZ_GEN_COST").is_some() && (self.start.elapsed().as_secs_f32() % 1.0) < dt {
+            let list: Vec<String> =
+                full.iter().map(|(i, c)| format!("calque {} : {c:.1} ms entier, part {:.2}", i + 1, self.layers[*i].gen_res.unwrap_or(1.0))).collect();
+            println!("visuels : {:.0} i/s (écran {:.0}), secours {:.2} | {}", self.fps, self.fps_top, self.gen_auto, list.join(" | "));
+        }
+        if lowered {
+            // La baisse vient d'être faite : on laisse à la cadence le temps de remonter.
+            self.gen_auto_timer = -1.0;
+        }
+        // Quand c'est la définition minimale qui retient la cadence (choix de l'utilisateur),
+        // le secours n'a rien à corriger.
+        let (low, high) = (self.fps_top * 0.8, self.fps_top * 0.95);
+        self.gen_auto_timer += dt;
+        self.gen_auto_hold = (self.gen_auto_hold - dt).max(0.0);
+        if self.gen_auto_timer > 1.0 && self.fps < low && self.gen_auto > 0.35 && !floored {
+            self.gen_auto = (self.gen_auto * 0.85).max(0.35);
+            self.gen_auto_timer = 0.0;
+            self.gen_auto_hold = 20.0;
+        } else if self.gen_auto_timer > 4.0 && self.fps > high && self.gen_auto < 1.0 && self.gen_auto_hold <= 0.0 {
+            self.gen_auto = (self.gen_auto / 0.85).min(1.0);
+            self.gen_auto_timer = 0.0;
+            // Si la machine ne suit pas à ce cran, on y reviendra moins vite.
+            self.gen_auto_hold = 10.0;
+        }
+    }
+
     /// Image d'une sortie : les calques qui lui sont attribués.
     pub(super) fn draw_params_for(&mut self, out: usize) -> DrawParams {
         let mut layers = Vec::new();
@@ -463,7 +574,9 @@ impl OzApp {
         // Champ de forme : moitié de la définition du masque (il varie en douceur).
         let shape_size = (mask_size.0 / 2, mask_size.1 / 2);
         let sketch = self.sketch_source();
+        let camera = self.camera_source();
         let group_lights = self.group_lights();
+        let (quality, auto_scale) = (self.gen_quality, self.gen_auto);
         for (li, (rt, cfg)) in self.layers.iter_mut().zip(&self.project.layers).enumerate() {
             // Visibilité et opacité du groupe comprises.
             let mut opacity = self.project.layer_opacity(li);
@@ -477,6 +590,12 @@ impl OzApp {
             } else {
                 cfg.effects
             };
+            // LFO du calque : les réglages oscillent autour de la valeur de leur curseur.
+            let lfo_time = crate::lfo::Clock { time: self.start.elapsed().as_secs_f64(), beat: self.rhythm.beat_pos };
+            if !self.bypass_fx && !cfg.lfos.is_empty() {
+                effects = crate::lfo::apply_fx(&cfg.lfos, &effects, lfo_time);
+            }
+            let gen_lfo = |param: crate::lfo::GenParam, base: f32| crate::lfo::apply_gen(&cfg.lfos, param, base, lfo_time);
             // Effet de son groupe : lumière et couleur de ce calque à cet instant.
             if let Some(Some((light, fx))) = group_lights.get(li) {
                 opacity *= fx.dim + (1.0 - fx.dim) * light.level;
@@ -491,19 +610,79 @@ impl OzApp {
             }
             let feather = cfg.mask.feather / out_size.y.max(1.0) / 2.0;
             // Dessin à distance : il remplace la vidéo du calque.
-            let drawn = sketch.as_ref().filter(|_| cfg.sketch);
+            // La caméra (éléments colorés à alpha prémultiplié, ou son image) remplace aussi la vidéo.
+            let replaced = cfg.sketch || cfg.camera;
+            let drawn: Option<(SourceRef, bool)> = if cfg.camera {
+                camera.clone()
+            } else if cfg.sketch {
+                sketch.clone().map(|s| (s, true))
+            } else {
+                None
+            };
             if rt.uid == 0 {
                 rt.uid = video::new_source_uid();
             }
+            let mesh = rt.mesh(&cfg.warp);
+            // Shaders ISF du visuel (motif de départ et d'arrivée), avec les réglages du calque.
+            let mut isf = Vec::new();
+            let mut isf_rev = 0u64;
+            for id in [rt.gen_from.0, rt.gen_shown.0].into_iter().filter_map(Pattern::isf) {
+                if isf.iter().any(|d: &crate::isf_gpu::IsfDraw| d.id == id) {
+                    continue;
+                }
+                let Some(shader) = crate::isf::get(id) else { continue };
+                let mut values: Vec<(String, [f32; 4])> =
+                    cfg.isf_params.get(&shader.name).map_or(Vec::new(), |m| m.iter().map(|(k, v)| (k.clone(), *v)).collect());
+                for l in &cfg.lfos {
+                    let crate::lfo::Target::Shader { shader: name, input } = &l.target else { continue };
+                    let Some(i) = shader.inputs.iter().find(|i| name == &shader.name && &i.name == input) else { continue };
+                    let k = match values.iter().position(|(n, _)| n == input) {
+                        Some(k) => k,
+                        None => {
+                            values.push((input.clone(), i.default));
+                            values.len() - 1
+                        }
+                    };
+                    values[k].1[0] = l.moved(values[k].1[0], i.min[0], i.max[0], lfo_time);
+                }
+                let beat = rhythm_on && pulse.beat;
+                for (_, v) in &values {
+                    for x in v {
+                        isf_rev = isf_rev.wrapping_mul(0x0100_0000_01b3).wrapping_add(u64::from(x.to_bits()));
+                    }
+                }
+                isf_rev = isf_rev.wrapping_mul(31).wrapping_add(u64::from(id)).wrapping_add(u64::from(beat)).wrapping_add(shader.version << 8);
+                let sound = if rhythm_on { [pulse.level, pulse.bass, pulse.high] } else { [0.0; 3] };
+                isf.push(crate::isf_gpu::IsfDraw { id, values, beat, sound });
+            }
+            // Définition du visuel : celle de la surface sur la sortie, à la qualité choisie
+            // (par crans de 32 px : pas de nouvelle texture à chaque retouche de la surface).
+            let gen_size = if rt.gen_from.0 != Pattern::Off || rt.gen_shown.0 != Pattern::Off {
+                let (du, dv) = crate::renderer::mesh_density(&mesh, (out_size.x, out_size.y));
+                let heavy = rt.gen_from.0.is_3d() || rt.gen_shown.0.is_3d();
+                let full = dv.max(du / aspect).clamp(96.0, 4320.0);
+                rt.gen_full_mpx = full * full * aspect * 1e-6;
+                // En automatique, la part mesurée pour ce visuel dès qu'elle est connue.
+                let scale = match rt.gen_res {
+                    Some(s) if quality == crate::generator::GenQuality::Auto => s,
+                    _ => quality.scale(auto_scale, heavy),
+                };
+                let h = full * scale;
+                let h = ((h / 32.0).ceil() * 32.0).clamp(96.0, 4320.0).min(8192.0 / aspect);
+                ((h * aspect).round() as u32, h as u32)
+            } else {
+                (0, 0)
+            };
             layers.push(LayerDraw {
                 id: rt.uid,
                 // Calque du dessin sans serveur (onglet fermé, rien de dessiné) : pas d'image, et
                 // surtout pas la vidéo (non décodée) qu'il remplace.
-                a: drawn.cloned().or_else(|| rt.current.as_ref().filter(|_| !cfg.sketch).map(source)),
-                src_alpha: drawn.is_some(),
-                b: if cfg.sketch { None } else { rt.next.as_ref().map(source) },
+                a: drawn.as_ref().map(|d| d.0.clone()).or_else(|| rt.current.as_ref().filter(|_| !replaced).map(source)),
+                src_alpha: drawn.as_ref().is_some_and(|d| d.1),
+                b: if replaced { None } else { rt.next.as_ref().map(source) },
                 mix: if drawn.is_some() { 0.0 } else { rt.fade.clamp(0.0, 1.0) },
-                mesh: rt.mesh(&cfg.warp),
+                mesh,
+                isf,
                 mask: cfg
                     .mask
                     .is_active()
@@ -516,16 +695,18 @@ impl OzApp {
                     to: rt.gen_shown.0,
                     to_palette: rt.gen_shown.1,
                     fade: rt.gen_fade,
-                    mix: cfg.generator.mix,
+                    mix: gen_lfo(crate::lfo::GenParam::Mix, cfg.generator.mix),
                     time: rt.gen_time,
-                    hue: cfg.generator.hue + rt.gen_hue,
-                    scale: cfg.generator.scale,
-                    detail: cfg.generator.detail,
+                    hue: gen_lfo(crate::lfo::GenParam::Hue, cfg.generator.hue) + rt.gen_hue,
+                    scale: gen_lfo(crate::lfo::GenParam::Scale, cfg.generator.scale),
+                    detail: gen_lfo(crate::lfo::GenParam::Detail, cfg.generator.detail),
                     aspect,
                     paint: rt.paint_draw,
                     road: rt.road_draw,
                     face: rt.face_draw,
                     chem: rt.chem_draw,
+                    size: gen_size,
+                    isf_rev,
                 },
                 face_photo: rt.face_photo.as_ref().and_then(|(_, p)| p.clone()).filter(|_| rt.face_draw.photo != 0),
                 // Destruction : réglage manuel, boucle ou « Casser ! », le plus avancé des trois.
@@ -544,11 +725,17 @@ impl OzApp {
                 phases: if self.bypass_fx { Phases::default() } else { rt.phases },
             });
         }
+        // Calage de la caméra, mémorisation du fond : cette sortie en noir ou en blanc.
+        let forced = self.camera.forced(out, &self.project.camera);
+        if forced == Some(false) {
+            layers.clear();
+        }
         DrawParams {
             layers,
             time: self.start.elapsed().as_secs_f32(),
-            master: self.project.master * (1.0 - self.blackout_level),
-            white: self.white_screen || self.cutout.as_ref().is_some_and(|ed| ed.white),
+            master: if forced.is_some() { 1.0 } else { self.project.master * (1.0 - self.blackout_level) },
+            white: forced == Some(true)
+                || forced.is_none() && (self.white_screen || self.cutout.as_ref().is_some_and(|ed| ed.white)),
         }
     }
 
