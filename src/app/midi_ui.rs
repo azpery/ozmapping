@@ -1,15 +1,22 @@
-//! Onglet MIDI : l'Akai MPD218 dessiné, pour assigner d'un clic une commande à chaque pad
-//! et potentiomètre ; exécution des commandes reçues.
+//! Onglet MIDI : l'Akai MPD218 et l'Akai APC mini dessinés, pour assigner d'un clic une
+//! commande à chaque pad, bouton, potentiomètre ou curseur ; exécution des commandes reçues
+//! et voyants des pads de l'APC mini.
 
 use std::collections::HashMap;
 
 use super::*;
-use crate::midi::{self, Action, Control, FX_PARAMS};
+use crate::midi::{self, Action, Control, Device, FX_PARAMS};
 
 /// État MIDI de la session (non enregistré ; les assignations sont dans `OzApp::midi_setup`).
 #[derive(Default)]
 pub(super) struct MidiRuntime {
-    input: Option<midi::Input>,
+    /// Contrôleurs ouverts (un port chacun).
+    inputs: Vec<midi::Input>,
+    /// Sortie vers l'APC mini et dernier message envoyé à chaque voyant.
+    output: Option<midi::Output>,
+    led_sent: HashMap<Control, [u8; 3]>,
+    /// Contrôleur dessiné (sinon : celui qui est branché).
+    view: Option<Device>,
     ports: Vec<String>,
     /// Dernière recherche des ports (s).
     ports_at: f64,
@@ -35,6 +42,11 @@ pub(super) struct MidiRuntime {
 }
 
 impl MidiRuntime {
+    /// Dessine ce contrôleur dans l'onglet MIDI.
+    pub(super) fn show(&mut self, d: Device) {
+        self.view = Some(d);
+    }
+
     fn follow(&self) -> bool {
         self.follow.unwrap_or(true)
     }
@@ -48,26 +60,34 @@ impl OzApp {
         if now - self.midi.ports_at > 2.0 {
             self.midi.ports_at = now;
             self.midi.ports = midi::ports();
-            if self.midi.input.as_ref().is_some_and(|i| !self.midi.ports.contains(&i.port)) {
-                self.midi.input = None;
-            }
-            if self.midi.input.is_none() {
-                if let Some(port) = midi::pick_port(&self.midi.ports, self.midi_setup.port.as_deref()) {
-                    match midi::Input::open(&port) {
-                        Ok(i) => {
-                            self.midi.input = Some(i);
-                            self.midi.error = None;
-                        }
+            let want = midi::pick_ports(&self.midi.ports, self.midi_setup.port.as_deref());
+            self.midi.inputs.retain(|i| want.contains(&i.port));
+            self.midi.error = None;
+            for port in &want {
+                if !self.midi.inputs.iter().any(|i| &i.port == port) {
+                    match midi::Input::open(port) {
+                        Ok(i) => self.midi.inputs.push(i),
                         Err(e) => self.midi.error = Some(format!("{e:#}")),
                     }
                 }
             }
+            // Voyants de l'APC mini : la sortie du même appareil.
+            let apc = self.midi.inputs.iter().find(|i| Device::of_port(&i.port) == Some(Device::ApcMini)).map(|i| i.port.clone());
+            match apc {
+                None => self.midi.output = None,
+                Some(port) if self.midi.output.is_none() => {
+                    if let Ok(o) = midi::Output::open_for(&port) {
+                        self.midi.output = Some(o);
+                        self.midi.led_sent.clear();
+                    }
+                }
+                Some(_) => {}
+            }
         }
-        let Some(events) = self.midi.input.as_ref().map(midi::Input::drain) else { return };
-        if events.is_empty() {
-            return;
+        let events: Vec<midi::Event> = self.midi.inputs.iter().flat_map(midi::Input::drain).collect();
+        if !events.is_empty() {
+            ctx.request_repaint();
         }
-        ctx.request_repaint();
         for e in events {
             // Apprentissage : le message touché devient celui de la commande choisie.
             if self.midi.learning && e.on {
@@ -82,20 +102,19 @@ impl OzApp {
             self.midi.last = Some((e, control));
             let Some(c) = control else { continue };
             match c {
-                Control::Pad { bank, .. } => {
-                    self.midi.pad_bank = bank;
-                    if e.on {
-                        self.midi.hits.insert(c, (now, e.value));
-                    }
-                }
-                Control::Knob { bank, .. } => {
-                    self.midi.knob_bank = bank;
-                    self.midi.values.insert(c, e.value);
-                }
+                Control::Pad { bank, .. } => self.midi.pad_bank = bank,
+                Control::Knob { bank, .. } => self.midi.knob_bank = bank,
+                _ => {}
+            }
+            if !c.is_pad() {
+                self.midi.values.insert(c, e.value);
+            } else if e.on {
+                self.midi.hits.insert(c, (now, e.value));
             }
             // Sélection sur le dessin, sans faire défiler le panneau (on joue, on ne règle pas).
             if self.midi.follow() && e.on {
                 self.midi.selected = Some(c);
+                self.midi.view = Some(c.device());
             }
             let action = self.midi_setup.action(c).clone();
             if c.is_pad() {
@@ -104,6 +123,75 @@ impl OzApp {
                 self.midi_value(&action, f32::from(e.value) / 127.0);
             }
         }
+        self.midi_leds(now);
+    }
+
+    /// Voyants de l'APC mini : chaque pad assigné s'allume à la couleur de sa commande
+    /// (tamisé au repos ; vif quand on le frappe, quand sa bascule est active, ou sur les
+    /// temps pour Tap). Seuls les voyants qui changent sont envoyés.
+    fn midi_leds(&mut self, now: f64) {
+        if self.midi.output.is_none() {
+            return;
+        }
+        let beat = self.beat_env();
+        let mut changes = Vec::new();
+        let controls = (0..midi::GRID as u8).map(|index| Control::Grid { index }).chain((0..midi::BUTTONS as u8).map(|index| Control::Button { index }));
+        for c in controls {
+            let a = self.midi_setup.action(c);
+            let hit = self.midi.hits.get(&c).is_some_and(|(t, _)| now - t < 0.2);
+            let color = match action_color(a) {
+                midi::apc_color::OFF if hit => midi::apc_color::WHITE,
+                k => k,
+            };
+            let bright = hit || (*a == Action::Tap && beat > 0.5) || self.midi_action_on(a);
+            // Bouton (une seule couleur) : allumé quand sa commande est active ou frappée.
+            let color = if matches!(c, Control::Button { .. }) && !bright { midi::apc_color::OFF } else { color };
+            if let Some(m) = midi::apc_led(c, color, bright) {
+                if self.midi.led_sent.get(&c) != Some(&m) {
+                    changes.push((c, m));
+                }
+            }
+        }
+        let Some(out) = &mut self.midi.output else { return };
+        for (c, m) in changes {
+            if out.send(&m) {
+                self.midi.led_sent.insert(c, m);
+            } else {
+                // Débranché : la sortie sera rouverte à la prochaine relecture des ports.
+                self.midi.output = None;
+                self.midi.led_sent.clear();
+                return;
+            }
+        }
+    }
+
+    /// La bascule que commande `a` est active (voyant vif).
+    fn midi_action_on(&self, a: &Action) -> bool {
+        let sel = self.sel();
+        match a {
+            Action::Blackout | Action::BlackoutHold => self.blackout,
+            Action::White => self.white_screen,
+            Action::Bypass => self.bypass_fx,
+            Action::Grid => self.grid,
+            Action::Chain => self.project.chain.enabled,
+            Action::Record => self.recorder.is_some(),
+            Action::LedLive => self.led.live,
+            Action::LaserArm => self.laser.armed,
+            Action::SelectLayer { layer } => *layer == sel,
+            Action::AutoFx => self.project.layers[sel].auto.enabled,
+            Action::MixAuto => self.project.layers[sel].mix.enabled,
+            Action::React => self.project.layers[sel].react.enabled,
+            Action::LedChain => self.project.leds.scenario.chain,
+            _ => false,
+        }
+    }
+
+    /// Contrôleur dessiné : celui choisi, sinon celui qui est branché.
+    fn midi_view(&self) -> Device {
+        self.midi.view.unwrap_or_else(|| {
+            let has = |d| self.midi.inputs.iter().any(|i| Device::of_port(&i.port) == Some(d));
+            if has(Device::ApcMini) && !has(Device::Mpd218) { Device::ApcMini } else { Device::Mpd218 }
+        })
     }
 
     /// Commande d'un pad (`on` : appui, sinon relâchement).
@@ -341,21 +429,23 @@ impl OzApp {
     pub(super) fn midi_ui(&mut self, ui: &mut egui::Ui) {
         theme::section(ui, ic::SQUARES_FOUR, "Contrôleur MIDI");
         // Port et état de la connexion.
-        ui.horizontal(|ui| {
-            let current = self.midi.input.as_ref().map(|i| i.port.clone());
-            let (text, color) = match &current {
-                Some(p) => (format!("{} {p}", ic::CHECK_SQUARE), ACCENT),
-                None => (format!("{} Aucun contrôleur branché", ic::PROHIBIT), WARN),
+        ui.horizontal_wrapped(|ui| {
+            let current: Vec<&str> = self.midi.inputs.iter().map(|i| i.port.as_str()).collect();
+            let (text, color) = if current.is_empty() {
+                (format!("{} Aucun contrôleur branché", ic::PROHIBIT), WARN)
+            } else {
+                (format!("{} {}", ic::CHECK_SQUARE, current.join(" · ")), ACCENT)
             };
             ui.label(egui::RichText::new(text).color(color));
         });
-        if self.midi.ports.len() > 1 || self.midi.input.is_none() {
+        if self.midi.ports.len() > 1 || self.midi.inputs.is_empty() {
             ui.horizontal(|ui| {
                 ui.label("Port");
-                let shown = self.midi_setup.port.clone().unwrap_or_else(|| "automatique (MPD218)".into());
+                let auto = "automatique (MPD218, APC mini)";
+                let shown = self.midi_setup.port.clone().unwrap_or_else(|| auto.into());
                 let mut choice = None;
                 egui::ComboBox::from_id_salt("midi_port").selected_text(shown).width(200.0).show_ui(ui, |ui| {
-                    if ui.selectable_label(self.midi_setup.port.is_none(), "automatique (MPD218)").clicked() {
+                    if ui.selectable_label(self.midi_setup.port.is_none(), auto).clicked() {
                         choice = Some(None);
                     }
                     for p in &self.midi.ports {
@@ -366,7 +456,8 @@ impl OzApp {
                 });
                 if let Some(c) = choice {
                     self.midi_setup.port = c;
-                    self.midi.input = None;
+                    self.midi.inputs.clear();
+                    self.midi.output = None;
                     self.midi.ports_at = 0.0;
                 }
             });
@@ -383,11 +474,234 @@ impl OzApp {
             self.midi.follow = Some(follow);
         }
         ui.add_space(4.0);
-        self.midi_device(ui);
+        let view = self.midi_view();
+        ui.horizontal(|ui| {
+            for d in Device::ALL {
+                if ui.selectable_label(view == d, d.name()).clicked() {
+                    self.midi.view = Some(d);
+                }
+            }
+        });
+        match view {
+            Device::Mpd218 => self.midi_device(ui),
+            Device::ApcMini => self.midi_device_apc(ui),
+        }
         ui.add_space(6.0);
         self.midi_editor(ui);
         ui.add_space(6.0);
-        self.midi_presets(ui);
+        match view {
+            Device::Mpd218 => self.midi_presets(ui),
+            Device::ApcMini => self.midi_presets_apc(ui),
+        }
+    }
+
+    /// L'APC mini dessiné comme l'appareil : la grille de 8 × 8 pads, les 8 boutons de droite,
+    /// les 8 boutons sous la grille, les 9 curseurs. Chaque pad assigné prend la couleur de sa
+    /// commande, comme sur l'appareil. Clic : choisir la commande.
+    fn midi_device_apc(&mut self, ui: &mut egui::Ui) {
+        let w = ui.available_width().min(460.0);
+        let h = w * 1.04;
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+        let painter = ui.painter_at(rect);
+        let at = |x: f32, y: f32| rect.min + Vec2::new(x * w, y * h);
+        painter.rect_filled(rect, 12.0, Color32::from_rgb(24, 24, 27));
+        painter.rect_stroke(rect, 12.0, Stroke::new(1.0, Color32::from_rgb(58, 60, 66)), egui::StrokeKind::Inside);
+        let now = self.clock();
+        let beat = self.beat_env();
+        let print = Color32::from_rgb(215, 215, 220);
+        let mut clicked = None;
+        painter.text(at(0.04, 0.02), egui::Align2::LEFT_TOP, "AKAI", egui::FontId::proportional(w * 0.036), print);
+        painter.text(at(0.96, 0.018), egui::Align2::RIGHT_TOP, "APC mini", egui::FontId::proportional(w * 0.042), print);
+
+        // Pads et boutons : même dessin, le bouton plus petit et d'une seule couleur.
+        let mut pad = |ui: &mut egui::Ui, c: Control, r: Rect, label: bool| {
+            let bound = self.midi_setup.action(c).clone();
+            let glow = self.midi.hits.get(&c).map_or(0.0, |(t, vel)| {
+                let age = (now - t) as f32;
+                (1.0 - age / 0.45).max(0.0) * (0.35 + 0.65 * f32::from(*vel) / 127.0)
+            });
+            let glow = if bound == Action::Tap { glow.max(beat * 0.85) } else { glow };
+            let glow = if self.midi_action_on(&bound) { glow.max(0.8) } else { glow };
+            if glow > 0.0 || bound == Action::Tap {
+                ui.ctx().request_repaint();
+            }
+            let [cr, cg, cb] = midi::apc_color::rgb(match action_color(&bound) {
+                midi::apc_color::OFF => midi::apc_color::WHITE,
+                k => k,
+            });
+            let lit = Color32::from_rgb(cr, cg, cb);
+            let rest = if bound == Action::None { Color32::from_rgb(38, 39, 43) } else { lerp_color(Color32::from_rgb(38, 39, 43), lit, 0.32) };
+            painter.rect_filled(r, 3.0, lerp_color(rest, lit, glow));
+            if self.midi.selected == Some(c) {
+                painter.rect_stroke(r, 3.0, Stroke::new(2.5, ACCENT), egui::StrokeKind::Inside);
+            }
+            if label && bound != Action::None {
+                let text = elide(&bound.short(), 16);
+                let galley = painter.layout(text, egui::FontId::proportional(7.5), Color32::WHITE, r.width() - 3.0);
+                painter.with_clip_rect(r).galley(r.center() - galley.size() * 0.5, galley, Color32::WHITE);
+            }
+            let resp = ui
+                .interact(r, ui.scope_id().with(("midi", c)), Sense::click())
+                .on_hover_text(format!("{} · {}", c.name(), if bound == Action::None { "libre".into() } else { bound.short() }))
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.clicked() {
+                clicked = Some(c);
+            }
+        };
+
+        // Grille : 8 colonnes, 8 rangées, la note 0 en bas à gauche.
+        let grid = Rect::from_min_max(at(0.04, 0.085), at(0.865, 0.66));
+        let gap = w * 0.008;
+        let cw = (grid.width() - 7.0 * gap) / 8.0;
+        let ch = (grid.height() - 7.0 * gap) / 8.0;
+        for row in 0..8u8 {
+            let y = grid.min.y + f32::from(row) * (ch + gap);
+            for col in 0..8u8 {
+                let r = Rect::from_min_size(egui::pos2(grid.min.x + f32::from(col) * (cw + gap), y), Vec2::new(cw, ch));
+                pad(ui, Control::Grid { index: (7 - row) * 8 + col }, r, true);
+            }
+            // Bouton de droite de la rangée.
+            let b = Rect::from_center_size(egui::pos2(rect.min.x + 0.925 * w, y + ch * 0.5), Vec2::new(w * 0.05, ch * 0.62));
+            pad(ui, Control::Button { index: 8 + row }, b, false);
+        }
+        // Boutons sous la grille, un par colonne.
+        for col in 0..8u8 {
+            let center = egui::pos2(grid.min.x + f32::from(col) * (cw + gap) + cw * 0.5, rect.min.y + 0.7 * h);
+            pad(ui, Control::Button { index: col }, Rect::from_center_size(center, Vec2::new(cw * 0.62, h * 0.03)), false);
+        }
+        let shift = Rect::from_center_size(egui::pos2(rect.min.x + 0.925 * w, rect.min.y + 0.7 * h), Vec2::new(w * 0.05, h * 0.03));
+        painter.rect_filled(shift, 3.0, Color32::from_rgb(14, 14, 16));
+        painter.rect_stroke(shift, 3.0, Stroke::new(1.0, Color32::from_rgb(60, 62, 68)), egui::StrokeKind::Inside);
+        painter.text(shift.center_bottom() + Vec2::new(0.0, 1.0), egui::Align2::CENTER_TOP, "SHIFT", egui::FontId::proportional(6.5), print);
+
+        // Curseurs : 8 sous les colonnes, le 9e sous les boutons de droite.
+        let (top, bottom) = (rect.min.y + 0.77 * h, rect.min.y + 0.94 * h);
+        for index in 0..midi::FADERS as u8 {
+            let c = Control::Fader { index };
+            let x = if index < 8 { grid.min.x + f32::from(index) * (cw + gap) + cw * 0.5 } else { rect.min.x + 0.925 * w };
+            let bound = self.midi_setup.action(c).clone();
+            let v = self.midi.values.get(&c).copied().map_or(0.0, |v| f32::from(v) / 127.0);
+            painter.line_segment([egui::pos2(x, top), egui::pos2(x, bottom)], Stroke::new(3.0, Color32::from_rgb(10, 10, 12)));
+            let cap = Rect::from_center_size(egui::pos2(x, bottom - v * (bottom - top)), Vec2::new(w * 0.05, h * 0.028));
+            painter.rect_filled(cap, 2.0, Color32::from_rgb(70, 72, 80));
+            painter.line_segment([cap.left_center(), cap.right_center()], Stroke::new(1.0, Color32::WHITE));
+            let hit = Rect::from_min_max(egui::pos2(x - cw * 0.5, top - h * 0.02), egui::pos2(x + cw * 0.5, rect.max.y - 2.0));
+            if self.midi.selected == Some(c) {
+                painter.rect_stroke(hit, 4.0, Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+            }
+            let text = if bound == Action::None { (index + 1).to_string() } else { elide(&bound.short(), 9) };
+            let color = if bound == Action::None { print } else { ACCENT };
+            painter.text(egui::pos2(x, bottom + h * 0.022), egui::Align2::CENTER_TOP, text, egui::FontId::proportional(7.5), color);
+            let resp = ui
+                .interact(hit, ui.scope_id().with(("midi", c)), Sense::click())
+                .on_hover_text(format!("{} · {}", c.name(), if bound == Action::None { "libre".into() } else { bound.short() }))
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.clicked() {
+                clicked = Some(c);
+            }
+        }
+        if let Some(c) = clicked {
+            self.midi.selected = Some(c);
+            self.midi.reveal = true;
+            self.midi.learning = false;
+        }
+    }
+
+    /// Disposition proposée pour l'APC mini : le tableau en haut comme un lanceur de clips,
+    /// puis presets, visuels favoris, effets, et la rangée du bas (la plus près des mains)
+    /// pour ce qui doit tomber sous les doigts sans regarder : noir, pause, tempo, Tap.
+    pub(super) fn midi_apc_live_layout(&mut self) {
+        let grid = |row_from_top: usize, col: usize| Control::Grid { index: ((7 - row_from_top) * 8 + col) as u8 };
+        let fx = |name: &str| Action::Effect { param: midi::FX_PARAMS.iter().position(|p| p.0 == name).unwrap_or(0) };
+        let presets: Vec<String> = self.builtin_presets.iter().chain(&self.project.presets).map(|p| p.name.clone()).collect();
+        let preset = |k: usize| presets.get(k).map_or(Action::None, |name| Action::Preset { name: name.clone() });
+        // Visuels : les favoris ; s'il en manque, la suite des presets garde la rangée pleine.
+        let favorites: Vec<Pattern> = self.gen_favorites.iter().copied().filter(|p| *p != Pattern::Off).take(7).collect();
+        let fx_row = [
+            Action::RandomEffect, Action::AutoFx, Action::MixAuto, Action::React,
+            Action::Shatter, Action::Bypass, Action::ClearEffects, Action::Chain,
+        ];
+        let stage_row = [
+            Action::BlackoutHold, Action::Blackout, Action::White, Action::Pause,
+            Action::Reverse, Action::TempoHalf, Action::TempoDouble, Action::Tap,
+        ];
+        for col in 0..8 {
+            for layer in 0..4 {
+                self.midi_setup.set_action(grid(layer, col), Action::PlayCell { layer, column: col });
+            }
+            self.midi_setup.set_action(grid(4, col), preset(col));
+            let visual = match favorites.get(col) {
+                Some(p) => Action::Visual { pattern: *p },
+                None if col == 7 => Action::Visual { pattern: Pattern::Off },
+                None => preset(8 + col - favorites.len()),
+            };
+            self.midi_setup.set_action(grid(5, col), visual);
+            self.midi_setup.set_action(grid(6, col), fx_row[col].clone());
+            self.midi_setup.set_action(grid(7, col), stage_row[col].clone());
+            self.midi_setup.set_action(Control::Button { index: col as u8 }, Action::PlayColumn { column: col });
+        }
+        let side = [
+            Action::SelectLayer { layer: 0 }, Action::SelectLayer { layer: 1 }, Action::SelectLayer { layer: 2 }, Action::SelectLayer { layer: 3 },
+            Action::PrevMedia, Action::NextMedia, Action::NextLayer, Action::Record,
+        ];
+        for (i, a) in side.into_iter().enumerate() {
+            self.midi_setup.set_action(Control::Button { index: 8 + i as u8 }, a);
+        }
+        let faders = [
+            Action::Opacity { layer: Some(0) }, Action::Opacity { layer: Some(1) }, Action::Opacity { layer: Some(2) }, Action::Opacity { layer: Some(3) },
+            Action::Speed, fx("Teinte"), fx("Kaléidoscope"), Action::VisualMix, Action::Master,
+        ];
+        for (i, a) in faders.into_iter().enumerate() {
+            self.midi_setup.set_action(Control::Fader { index: i as u8 }, a);
+        }
+    }
+
+    /// Remplissages rapides de l'APC mini.
+    fn midi_presets_apc(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Remplir d'un coup (APC mini)").strong());
+        let grid = |row_from_top: usize, col: usize| Control::Grid { index: ((7 - row_from_top) * 8 + col) as u8 };
+        if ui
+            .button(with_icon(ic::SQUARES_FOUR, "Disposition live"))
+            .on_hover_text(
+                "Grille, de haut en bas :\n\
+                 • 4 rangées vertes : cases du tableau (calques 1 à 4, colonnes 1 à 8)\n\
+                 • 1 rangée violette : presets d'effets\n\
+                 • 1 rangée cyan : vos visuels et shaders favoris, le dernier pad retire le visuel\n\
+                 • 1 rangée rose : effet au hasard, AUTO, mix auto, rythme, casser, sans effets, tout effacer, enchaînement\n\
+                 • 1 rangée du bas : noir maintenu, noir, blanc, pause, à l'envers, tempo ÷2, tempo ×2, Tap\n\
+                 Boutons sous la grille : colonnes du tableau. Boutons de droite : calques 1 à 4, média précédent, \
+                 suivant, calque suivant, enregistrement.\n\
+                 Curseurs : opacité des calques 1 à 4, vitesse, teinte, kaléidoscope, visuel par-dessus, général.\n\
+                 Remplace les commandes de l'APC mini.",
+            )
+            .clicked()
+        {
+            self.midi_apc_live_layout();
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.small_button("Grille = cases du tableau").on_hover_text("Rangée du haut : calque 1 ; colonnes 1 à 8").clicked() {
+                for layer in 0..8 {
+                    for column in 0..8 {
+                        self.midi_setup.set_action(grid(layer, column), Action::PlayCell { layer, column });
+                    }
+                }
+            }
+            if ui.small_button("Grille = presets").clicked() {
+                let names: Vec<String> = self.builtin_presets.iter().chain(&self.project.presets).map(|p| p.name.clone()).collect();
+                for i in 0..midi::GRID {
+                    let a = names.get(i).map_or(Action::None, |name| Action::Preset { name: name.clone() });
+                    self.midi_setup.set_action(grid(i / 8, i % 8), a);
+                }
+            }
+            if ui.small_button("Grille = médias").clicked() {
+                for index in 0..midi::GRID {
+                    self.midi_setup.set_action(grid(index / 8, index % 8), Action::LaunchMedia { index });
+                }
+            }
+            if ui.small_button("Effacer l'APC mini").clicked() {
+                self.midi_setup.bindings.retain(|b| b.control.device() != Device::ApcMini);
+            }
+        });
     }
 
     /// Le MPD218 dessiné comme l'appareil : à gauche le logo, les 6 potentiomètres (2 par rangée),
@@ -568,7 +882,7 @@ impl OzApp {
     fn midi_editor(&mut self, ui: &mut egui::Ui) {
         let Some(c) = self.midi.selected else {
             ui.label(
-                egui::RichText::new("Cliquez un pad ou un potentiomètre sur le dessin (ou touchez-le sur le contrôleur) pour lui donner une commande.")
+                egui::RichText::new("Cliquez un pad, un bouton, un potentiomètre ou un curseur sur le dessin (ou touchez-le sur le contrôleur) pour lui donner une commande.")
                     .small()
                     .color(TEXT_WEAK),
             );
@@ -591,7 +905,11 @@ impl OzApp {
             });
             ui.horizontal(|ui| {
                 if self.midi.learning {
-                    ui.label(egui::RichText::new(if c.is_pad() { "Frappez le pad sur le contrôleur…" } else { "Tournez le potentiomètre…" }).color(WARN));
+                    ui.label(egui::RichText::new(match c {
+                        Control::Fader { .. } => "Bougez le curseur…",
+                        Control::Knob { .. } => "Tournez le potentiomètre…",
+                        _ => "Frappez le pad sur le contrôleur…",
+                    }).color(WARN));
                     if ui.small_button("Annuler").clicked() {
                         self.midi.learning = false;
                     }
@@ -900,6 +1218,31 @@ fn c_num(c: Control) -> usize {
     match c {
         Control::Pad { bank, index } => bank as usize * midi::PADS + index as usize + 1,
         Control::Knob { bank, index } => bank as usize * midi::KNOBS + index as usize + 1,
+        Control::Grid { index } | Control::Button { index } | Control::Fader { index } => index as usize + 1,
+    }
+}
+
+/// Couleur du voyant d'un pad de l'APC mini selon le genre de sa commande (éteint : libre).
+fn action_color(a: &Action) -> u8 {
+    use midi::apc_color::*;
+    match a {
+        Action::None => OFF,
+        Action::PlayCell { .. } | Action::PlayColumn { .. } | Action::Chain => GREEN,
+        Action::Preset { .. } => PURPLE,
+        Action::RandomEffect | Action::ClearEffects | Action::AutoFx | Action::Shatter | Action::Bypass | Action::MixAuto | Action::React | Action::Effect { .. } => MAGENTA,
+        Action::LaunchMedia { .. } | Action::NextMedia | Action::PrevMedia | Action::Pause | Action::Reverse | Action::Speed => BLUE,
+        Action::Blackout | Action::BlackoutHold | Action::LaserStop | Action::Record => RED,
+        Action::Tap | Action::TempoHalf | Action::TempoDouble => YELLOW,
+        Action::Visual { .. } | Action::VisualMix | Action::Mode { .. } => CYAN,
+        Action::LedLive
+        | Action::LedScenario { .. }
+        | Action::LedSource { .. }
+        | Action::LedChain
+        | Action::DmxToggle { .. }
+        | Action::DmxHold { .. }
+        | Action::LaserArm
+        | Action::LaserCue { .. } => ORANGE,
+        _ => WHITE,
     }
 }
 

@@ -1,4 +1,6 @@
-//! Contrôleur MIDI : Akai MPD218 (16 pads et 6 potentiomètres, en trois banques A, B, C).
+//! Contrôleurs MIDI : Akai MPD218 (16 pads et 6 potentiomètres, en trois banques A, B, C) et
+//! Akai APC mini mk2 (grille de 8 × 8 pads lumineux, 8 boutons sous la grille, 8 à droite,
+//! 9 curseurs). Les deux peuvent être branchés ensemble : leurs messages ne se recouvrent pas.
 //!
 //! Chaque pad ou potentiomètre du dessin du contrôleur correspond à un message MIDI (note ou
 //! contrôleur) : les valeurs d'usine du MPD218 (preset 1) sont connues, et « Apprendre » les
@@ -17,6 +19,40 @@ use crate::leds::ScenarioKind;
 pub const BANKS: usize = 3;
 pub const PADS: usize = 16;
 pub const KNOBS: usize = 6;
+/// APC mini : pads de la grille, boutons (8 sous la grille puis 8 à droite), curseurs.
+pub const GRID: usize = 64;
+pub const BUTTONS: usize = 16;
+pub const FADERS: usize = 9;
+
+/// Contrôleur dessiné dans l'onglet MIDI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Device {
+    Mpd218,
+    ApcMini,
+}
+
+impl Device {
+    pub const ALL: [Device; 2] = [Device::Mpd218, Device::ApcMini];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Device::Mpd218 => "MPD218",
+            Device::ApcMini => "APC mini",
+        }
+    }
+
+    /// Contrôleur reconnu au nom de son port MIDI.
+    pub fn of_port(port: &str) -> Option<Device> {
+        let p = port.to_uppercase();
+        if p.contains("MPD218") {
+            Some(Device::Mpd218)
+        } else if p.contains("APC MINI") {
+            Some(Device::ApcMini)
+        } else {
+            None
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Kind {
@@ -63,23 +99,40 @@ pub fn parse(bytes: &[u8]) -> Option<Event> {
     }
 }
 
-/// Commande physique du MPD218 : pad (0 = en bas à gauche, de gauche à droite puis de bas en
+/// Commande physique. MPD218 : pad (0 = en bas à gauche, de gauche à droite puis de bas en
 /// haut, comme les numéros imprimés) ou potentiomètre (0 = en haut à gauche), dans une banque.
+/// APC mini : pad de la grille (0 = en bas à gauche, de gauche à droite puis de bas en haut),
+/// bouton (0 à 7 sous la grille, de gauche à droite ; 8 à 15 à droite, de haut en bas),
+/// curseur (0 = à gauche).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Control {
     Pad { bank: u8, index: u8 },
     Knob { bank: u8, index: u8 },
+    Grid { index: u8 },
+    Button { index: u8 },
+    Fader { index: u8 },
 }
 
 impl Control {
     pub fn all() -> impl Iterator<Item = Control> {
         let pads = (0..BANKS as u8).flat_map(|bank| (0..PADS as u8).map(move |index| Control::Pad { bank, index }));
         let knobs = (0..BANKS as u8).flat_map(|bank| (0..KNOBS as u8).map(move |index| Control::Knob { bank, index }));
-        pads.chain(knobs)
+        let grid = (0..GRID as u8).map(|index| Control::Grid { index });
+        let buttons = (0..BUTTONS as u8).map(|index| Control::Button { index });
+        let faders = (0..FADERS as u8).map(|index| Control::Fader { index });
+        pads.chain(knobs).chain(grid).chain(buttons).chain(faders)
     }
 
+    /// Déclenchement (pad, bouton) plutôt que valeur continue (potentiomètre, curseur).
     pub fn is_pad(self) -> bool {
-        matches!(self, Control::Pad { .. })
+        matches!(self, Control::Pad { .. } | Control::Grid { .. } | Control::Button { .. })
+    }
+
+    pub fn device(self) -> Device {
+        match self {
+            Control::Pad { .. } | Control::Knob { .. } => Device::Mpd218,
+            _ => Device::ApcMini,
+        }
     }
 
     pub fn name(self) -> String {
@@ -89,11 +142,17 @@ impl Control {
             Control::Knob { bank, index } => {
                 format!("Potentiomètre {} (banque {})", bank as usize * KNOBS + index as usize + 1, letter(bank))
             }
+            Control::Grid { index } => format!("Pad rangée {} · colonne {} (APC mini)", 8 - index / 8, index % 8 + 1),
+            Control::Button { index } if index < 8 => format!("Bouton {} sous la grille (APC mini)", index + 1),
+            Control::Button { index } => format!("Bouton {} à droite (APC mini)", index - 7),
+            Control::Fader { index } => format!("Curseur {} (APC mini)", index + 1),
         }
     }
 
     /// Message d'usine du MPD218 (preset 1) : pads en notes 36 à 83 sur le canal 10,
     /// potentiomètres en CC 3, 9, 12 à 27 sur le canal 1.
+    /// APC mini mk2 : grille en notes 0 à 63, boutons sous la grille en notes 100 à 107,
+    /// boutons de droite en notes 112 à 119, curseurs en CC 48 à 56, sur le canal 1.
     pub fn default_key(self) -> Key {
         const KNOB_CC: [u8; 18] = [3, 9, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27];
         match self {
@@ -101,6 +160,10 @@ impl Control {
             Control::Knob { bank, index } => {
                 Key { kind: Kind::Cc, channel: 0, number: KNOB_CC[bank as usize * KNOBS + index as usize] }
             }
+            Control::Grid { index } => Key { kind: Kind::Note, channel: 0, number: index },
+            Control::Button { index } if index < 8 => Key { kind: Kind::Note, channel: 0, number: 100 + index },
+            Control::Button { index } => Key { kind: Kind::Note, channel: 0, number: 112 + (index - 8) },
+            Control::Fader { index } => Key { kind: Kind::Cc, channel: 0, number: 48 + index },
         }
     }
 }
@@ -620,7 +683,7 @@ pub struct Binding {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MidiSetup {
-    /// Port choisi (sinon : le premier qui ressemble à un MPD218, ou le premier tout court).
+    /// Port choisi (sinon : tous les contrôleurs reconnus, ou le premier port tout court).
     pub port: Option<String>,
     /// Messages appris, à la place des valeurs d'usine.
     pub learned: Vec<(Control, Key)>,
@@ -706,13 +769,97 @@ impl Input {
     }
 }
 
-/// Port à ouvrir : celui choisi s'il est là, sinon un MPD218, sinon le premier.
-pub fn pick_port(ports: &[String], wanted: Option<&str>) -> Option<String> {
-    wanted
-        .and_then(|w| ports.iter().find(|p| p.as_str() == w))
-        .or_else(|| ports.iter().find(|p| p.to_uppercase().contains("MPD218")))
-        .or_else(|| ports.first())
-        .cloned()
+/// Ports à ouvrir : celui choisi s'il est là, sinon tous les contrôleurs reconnus (MPD218,
+/// APC mini), sinon le premier. L'APC mini mk2 a un second port « Notes » (mode clavier) :
+/// il n'est pas ouvert, les pads y joueraient en double.
+pub fn pick_ports(ports: &[String], wanted: Option<&str>) -> Vec<String> {
+    if let Some(p) = wanted.and_then(|w| ports.iter().find(|p| p.as_str() == w)) {
+        return vec![p.clone()];
+    }
+    let mut known: Vec<String> = Vec::new();
+    for d in Device::ALL {
+        let mut of: Vec<&String> = ports.iter().filter(|p| Device::of_port(p) == Some(d) && !is_notes_port(p)).collect();
+        // Sous Windows le second port s'appelle « MIDIIN2 (…) » : le premier suffit.
+        of.truncate(1);
+        known.extend(of.into_iter().cloned());
+    }
+    if known.is_empty() { ports.first().cloned().into_iter().collect() } else { known }
+}
+
+fn is_notes_port(port: &str) -> bool {
+    let p = port.to_uppercase();
+    p.contains("NOTES") || p.contains("MIDIIN2") || p.contains("MIDIOUT2")
+}
+
+/// Couleurs de la palette des pads de l'APC mini mk2 (numéro envoyé comme vélocité).
+pub mod apc_color {
+    pub const OFF: u8 = 0;
+    pub const WHITE: u8 = 3;
+    pub const RED: u8 = 5;
+    pub const ORANGE: u8 = 9;
+    pub const YELLOW: u8 = 13;
+    pub const GREEN: u8 = 21;
+    pub const CYAN: u8 = 37;
+    pub const BLUE: u8 = 45;
+    pub const PURPLE: u8 = 49;
+    pub const MAGENTA: u8 = 53;
+
+    /// Couleur à l'écran d'un numéro de la palette.
+    pub fn rgb(c: u8) -> [u8; 3] {
+        match c {
+            WHITE => [235, 235, 235],
+            RED => [255, 40, 30],
+            ORANGE => [255, 120, 20],
+            YELLOW => [250, 220, 30],
+            GREEN => [40, 220, 70],
+            CYAN => [30, 180, 255],
+            BLUE => [50, 80, 255],
+            PURPLE => [130, 70, 255],
+            MAGENTA => [255, 60, 230],
+            _ => [0, 0, 0],
+        }
+    }
+}
+
+/// Voyant d'un pad ou d'un bouton de l'APC mini mk2.
+/// Pads de la grille : note sur le canal 1 à 7 (luminosité de 10 à 100 % ; ici 50 % au repos,
+/// 100 % en vif), vélocité = couleur
+/// de la palette. Boutons (une seule couleur) : note sur le canal 1, vélocité 0 (éteint) ou 1.
+pub fn apc_led(c: Control, color: u8, bright: bool) -> Option<[u8; 3]> {
+    let note = c.default_key().number;
+    match c {
+        Control::Grid { .. } => Some([if bright { 0x96 } else { 0x92 }, note, color]),
+        Control::Button { .. } => Some([0x90, note, u8::from(color != apc_color::OFF)]),
+        _ => None,
+    }
+}
+
+/// Sortie MIDI vers l'APC mini (voyants des pads).
+pub struct Output {
+    conn: midir::MidiOutputConnection,
+}
+
+impl Output {
+    /// Ouvre la sortie du même appareil que le port d'entrée `input` (même nom, sinon le
+    /// premier port APC mini qui n'est pas celui des notes).
+    pub fn open_for(input: &str) -> Result<Self> {
+        let out = midir::MidiOutput::new("OZ Mapping").map_err(|e| anyhow!("MIDI indisponible : {e}"))?;
+        let ports = out.ports();
+        let name = |p: &midir::MidiOutputPort| out.port_name(p).unwrap_or_default();
+        let port = ports
+            .iter()
+            .find(|p| name(p) == input)
+            .or_else(|| ports.iter().find(|p| Device::of_port(&name(p)) == Some(Device::ApcMini) && !is_notes_port(&name(p))))
+            .ok_or_else(|| anyhow!("pas de sortie MIDI pour {input}"))?
+            .clone();
+        let port_name = name(&port);
+        let conn = out.connect(&port, "oz-mapping-out").map_err(|e| anyhow!("sortie {port_name} : {e}"))?;
+        Ok(Self { conn })
+    }
+
+    pub fn send(&mut self, bytes: &[u8]) -> bool {
+        self.conn.send(bytes).is_ok()
+    }
 }
 
 #[cfg(test)]
@@ -735,7 +882,7 @@ mod tests {
     fn factory_layout_is_unique_and_learnable() {
         let mut m = MidiSetup::default();
         let keys: std::collections::HashSet<Key> = Control::all().map(|c| m.key_of(c)).collect();
-        assert_eq!(keys.len(), BANKS * (PADS + KNOBS));
+        assert_eq!(keys.len(), BANKS * (PADS + KNOBS) + GRID + BUTTONS + FADERS);
         let pad5 = Control::Pad { bank: 0, index: 4 };
         assert_eq!(m.control_of(Key { kind: Kind::Note, channel: 9, number: 40 }), Some(pad5));
         // Un pad appris sur le message d'un autre : l'autre ne répond plus.
@@ -745,5 +892,36 @@ mod tests {
         for i in 0..FX_PARAMS.len() {
             assert!(fx_param(&mut Effects::default(), i).is_some());
         }
+    }
+
+    #[test]
+    fn apc_mini_layout_and_leds() {
+        let m = MidiSetup::default();
+        let note = |number| Key { kind: Kind::Note, channel: 0, number };
+        // Grille : note 0 en bas à gauche, 63 en haut à droite.
+        assert_eq!(m.control_of(note(0)), Some(Control::Grid { index: 0 }));
+        assert_eq!(m.control_of(note(63)), Some(Control::Grid { index: 63 }));
+        assert_eq!(m.control_of(note(100)), Some(Control::Button { index: 0 }));
+        assert_eq!(m.control_of(note(107)), Some(Control::Button { index: 7 }));
+        assert_eq!(m.control_of(note(112)), Some(Control::Button { index: 8 }));
+        assert_eq!(m.control_of(note(119)), Some(Control::Button { index: 15 }));
+        assert_eq!(m.control_of(Key { kind: Kind::Cc, channel: 0, number: 56 }), Some(Control::Fader { index: 8 }));
+        assert!(Control::Grid { index: 5 }.is_pad() && Control::Button { index: 9 }.is_pad() && !Control::Fader { index: 0 }.is_pad());
+        // Voyants : pad en couleur à pleine luminosité ou tamisé, bouton allumé ou éteint.
+        assert_eq!(apc_led(Control::Grid { index: 9 }, apc_color::GREEN, true), Some([0x96, 9, 21]));
+        assert_eq!(apc_led(Control::Grid { index: 9 }, apc_color::OFF, false), Some([0x92, 9, 0]));
+        assert_eq!(apc_led(Control::Button { index: 8 }, apc_color::RED, true), Some([0x90, 112, 1]));
+        assert_eq!(apc_led(Control::Fader { index: 0 }, apc_color::RED, true), None);
+    }
+
+    #[test]
+    fn opens_every_known_controller_but_not_the_notes_port() {
+        let p = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let ports = p(&["IAC Bus 1", "APC mini mk2 Control", "APC mini mk2 Notes", "MPD218 Port A"]);
+        assert_eq!(pick_ports(&ports, None), p(&["MPD218 Port A", "APC mini mk2 Control"]));
+        assert_eq!(pick_ports(&ports, Some("IAC Bus 1")), p(&["IAC Bus 1"]));
+        assert_eq!(pick_ports(&p(&["APC mini mk2", "MIDIIN2 (APC mini mk2)"]), None), p(&["APC mini mk2"]));
+        assert_eq!(pick_ports(&p(&["Clavier"]), None), p(&["Clavier"]));
+        assert_eq!(Device::of_port("APC mini mk2 Control"), Some(Device::ApcMini));
     }
 }

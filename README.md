@@ -265,11 +265,12 @@ Dans la scène 3D, les faisceaux s'arrêtent sur le premier objet touché (mur, 
 
 ![Onglet MIDI](docs/captures/midi.jpg)
 
-Onglet MIDI : l'Akai MPD218 est dessiné (6 potentiomètres, 16 pads, banques A, B, C) et se connecte tout seul dès qu'il est branché (ou choisir le port).
+Onglet MIDI : l'Akai MPD218 (6 potentiomètres, 16 pads, banques A, B, C) et l'Akai APC mini mk2 (grille de 8 × 8 pads, 8 boutons sous la grille, 8 à droite, 9 curseurs) sont dessinés et se connectent tout seuls dès qu'ils sont branchés, ensemble si besoin (ou choisir le port).
 
 - On frappe un pad ou on tourne un potentiomètre : il se sélectionne sur le dessin, il ne reste qu'à choisir sa commande. Les pads frappés s'allument, les potentiomètres montrent leur position.
 - **Pads** : case ou colonne du tableau, preset, effet au hasard, sans effet, média, média suivant / précédent, calque, blackout (bascule ou tant qu'on appuie), écran blanc, sans effets, mire, tap tempo, pause, lecture à l'envers, AUTO, « Casser ! », envoi aux WLED, scénario LED, appareil DMX (bascule ou tant qu'on appuie), laser (armer, STOP, réglage mémorisé).
 - **Potentiomètres** : luminosité générale, opacité d'un calque, vitesse de lecture, durée des transitions, luminosité des LEDs, ou un réglage d'effet (teinte, zoom, kaléidoscope, tourbillon…).
+- **APC mini** : les pads et boutons prennent les mêmes commandes que les pads, les curseurs les mêmes que les potentiomètres. Les pads s'allument sur l'appareil à la couleur de leur commande (vert : tableau, violet : presets, rose : effets, bleu : médias, rouge : noir et enregistrement, jaune : tempo, orange : LEDs, DMX et laser), plus fort quand la bascule est active ; Tap bat sur les temps. « Disposition live » remplit la grille, les boutons et les curseurs d'un coup.
 - « Apprendre » associe un pad du dessin au message réellement reçu (preset modifié sur le contrôleur, ou autre contrôleur MIDI). Des remplissages tout prêts sont proposés. Les assignations sont gardées d'une session à l'autre.
 
 ## Plusieurs machines en réseau
@@ -349,7 +350,7 @@ Sous Windows, Ctrl remplace Cmd. Dans la scène 3D (souris sur la vue, onglet LE
 - `src/leds.rs` : installation LED et scène 3D (contrôleurs, éléments, décor, groupes), couleurs (sortie, scénarios, son), envoi DDP et API JSON de WLED.
 - `src/dmx.rs` : appareils DMX, profils, univers, Art-Net, sACN, Enttec DMX USB Pro.
 - `src/laser.rs` : formes et images ILDA (texte, contours, audio, faisceaux, morphing), protocole Ether Dream.
-- `src/midi.rs` : MPD218, assignations, apprentissage (midir).
+- `src/midi.rs` : MPD218 et APC mini mk2 (voyants compris), assignations, apprentissage (midir).
 - `src/net.rs` : plusieurs machines en réseau (découverte UDP, liaisons TCP, morceaux du projet versionnés, copie des médias).
 - `src/rhythm.rs` : écoute audio (cpal), détection des temps, tap tempo, réactions des calques.
 - `src/automix.rs` : tirage des séquences du mix auto.

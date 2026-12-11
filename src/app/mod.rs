@@ -446,6 +446,12 @@ impl OzApp {
             isf: Default::default(),
         };
         crate::isf::refresh(std::time::Duration::ZERO);
+        // OZ_MIDI_TAB=apc (ou mpd) : ouvre l'onglet MIDI sur ce contrôleur (essais) ; apc-live : avec sa
+        // disposition live, sans l'enregistrer ailleurs que dans la session d'essai.
+        if let Ok(v) = std::env::var("OZ_MIDI_TAB") {
+            app.right_tab = RightTab::Midi;
+            app.midi.show(if v.starts_with("apc") { crate::midi::Device::ApcMini } else { crate::midi::Device::Mpd218 });
+        }
         // OZ_VISUALS_TAB=n : ouvre l'onglet Visuels sur sa section n (essais de l'interface).
         if let Some(n) = std::env::var("OZ_VISUALS_TAB").ok().and_then(|v| v.parse::<usize>().ok()) {
             app.right_tab = RightTab::Visuals;
@@ -488,6 +494,9 @@ impl OzApp {
         app.rhythm.band = session.rhythm_band;
         app.rhythm.eq = session.rhythm_eq;
         app.midi_setup = session.midi.clone();
+        if std::env::var("OZ_MIDI_TAB").is_ok_and(|v| v == "apc-live") {
+            app.midi_apc_live_layout();
+        }
         app.led.live = session.leds_live;
         app.gen_quality = session.gen_quality;
         app.gen_favorites = session.gen_favorites.clone();
