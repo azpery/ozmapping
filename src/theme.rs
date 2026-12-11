@@ -34,7 +34,10 @@ pub fn apply(ctx: &egui::Context) {
     }
     ctx.set_fonts(fonts);
 
-    ctx.global_style_mut(|style| {
+    // Toujours sombre, quel que soit le thème de Windows ou de macOS : sinon egui suit le
+    // système et, en mode clair, écrit en gris foncé et en noir sur nos fonds sombres.
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.all_styles_mut(|style| {
         style.text_styles = [
             (TextStyle::Heading, FontId::proportional(17.0)),
             (TextStyle::Body, FontId::proportional(13.5)),
@@ -91,6 +94,51 @@ pub fn apply(ctx: &egui::Context) {
         w.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(70, 78, 92));
         w.active.bg_stroke = Stroke::new(1.0, ACCENT);
     });
+}
+
+/// Interrupteur bien visible (case cochée verte quand il est actif), là où une case à cocher
+/// grise sur fond gris se verrait mal. Renvoie la réponse : `changed()` au clic.
+pub fn toggle(ui: &mut egui::Ui, on: &mut bool, text: &str) -> egui::Response {
+    let (icon, color) = if *on { (crate::icons::CHECK_SQUARE, ACCENT) } else { (crate::icons::SQUARE, TEXT_WEAK) };
+    let label = egui::RichText::new(with_icon(icon, text)).color(if *on { TEXT } else { TEXT_WEAK });
+    let mut resp = ui.add(
+        egui::Button::new(label)
+            .fill(if *on { ACCENT_DIM } else { WIDGET })
+            .stroke(Stroke::new(1.0, if *on { color } else { Color32::from_rgb(70, 78, 92) })),
+    );
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    resp
+}
+
+/// Interrupteur ON/OFF (pastille qui glisse, vert allumé, gris éteint). Renvoie la réponse :
+/// `changed()` au clic.
+pub fn switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    let size = egui::vec2(58.0, 24.0);
+    let (rect, mut resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    if ui.is_rect_visible(rect) {
+        let t = ui.ctx().animate_bool_responsive(resp.id, *on);
+        let fill = if *on { ACCENT_DIM } else { WIDGET };
+        let stroke = Stroke::new(1.0, if *on { ACCENT } else { Color32::from_rgb(90, 98, 112) });
+        let p = ui.painter();
+        let r = rect.height() / 2.0;
+        p.rect(rect, r, fill, stroke, egui::StrokeKind::Inside);
+        let knob_x = egui::lerp((rect.left() + r)..=(rect.right() - r), t);
+        p.circle_filled(egui::pos2(knob_x, rect.center().y), r - 4.0, if *on { ACCENT } else { TEXT_WEAK });
+        let (text, x, align) = if *on {
+            ("ON", rect.left() + 9.0, egui::Align2::LEFT_CENTER)
+        } else {
+            ("OFF", rect.right() - 8.0, egui::Align2::RIGHT_CENTER)
+        };
+        p.text(egui::pos2(x, rect.center().y), align, text, FontId::proportional(11.0), if *on { TEXT } else { TEXT_WEAK });
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Icône suivie d'un texte.

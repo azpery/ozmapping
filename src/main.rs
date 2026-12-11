@@ -26,6 +26,7 @@ mod mask;
 mod midi;
 mod net;
 mod paint;
+mod palettes;
 mod project;
 mod recorder;
 mod renderer;

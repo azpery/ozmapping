@@ -618,7 +618,9 @@ impl OzApp {
         ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
         // La bibliothèque de shaders a sa propre liste défilante, à la hauteur du panneau : pas
         // de seconde barre autour d'elle.
-        let own_scroll = self.right_tab == RightTab::Visuals && self.sub_tab[RightTab::Visuals as usize] == 8;
+        // Idem pour l'onglet LEDs > LEDs : page fixe, la liste et les réglages défilent chacun seul.
+        let own_scroll = (self.right_tab == RightTab::Visuals && self.sub_tab[RightTab::Visuals as usize] == 8)
+            || (self.right_tab == RightTab::Leds && self.sub_tab[RightTab::Leds as usize] == 1);
         egui::ScrollArea::new([true, !own_scroll])
             .id_salt("right")
             .auto_shrink([false, false])

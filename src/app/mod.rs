@@ -168,7 +168,7 @@ impl RightTab {
                 (ic::SHAPES, "Masque"),
             ],
             RightTab::Rhythm => &[(ic::WAVES, "Source"), (ic::SPARKLE, "Réaction")],
-            RightTab::Leds => &[(ic::CUBE, "Scène"), (ic::LIGHTBULB, "LEDs"), (ic::WIFI_HIGH, "Contrôleurs"), (ic::PLAY, "Sortie")],
+            RightTab::Leds => &[(ic::CUBE, "Scène"), (ic::LIGHTBULB, "Éléments LED"), (ic::WIFI_HIGH, "Contrôleurs"), (ic::PLAY, "Sortie")],
             RightTab::Dmx => &[(ic::LIGHTNING, "Appareils"), (ic::WIFI_HIGH, "Sortie")],
             RightTab::Laser => &[(ic::PENCIL_SIMPLE, "ILDA (formes)"), (ic::SQUARES_FOUR, "DMX (motifs)")],
             RightTab::Camera => &[

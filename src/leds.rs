@@ -12,7 +12,7 @@
 //! couleurs), redémarre le contrôleur et crée un segment par élément.
 
 use std::collections::HashMap;
-use std::io::{Read as _, Write as _};
+use std::io::{Read, Write as _};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
+
+pub use crate::palettes::Palette;
 use serde_json::{Value, json};
 
 /// Port DDP de WLED.
@@ -89,6 +91,8 @@ pub struct LedSetup {
     pub stretch: bool,
     /// Images par seconde envoyées aux WLED.
     pub fps: u32,
+    /// Renommer un élément le range à sa place selon son nom (ordre naturel : « 2 » avant « 10 »).
+    pub auto_sort: bool,
 }
 
 impl Default for LedSetup {
@@ -118,6 +122,7 @@ impl Default for LedSetup {
             projection: Projection::Front,
             stretch: false,
             fps: 40,
+            auto_sort: true,
         }
     }
 }
@@ -135,6 +140,9 @@ pub struct Controller {
     pub order: usize,
     /// Reçoit les couleurs en direct.
     pub enabled: bool,
+    /// Modèle choisi (nom dans `MODELS`). Vide dans les anciens projets : on le retrouve par les pins.
+    #[serde(default)]
+    pub model: String,
 }
 
 impl Default for Controller {
@@ -152,7 +160,17 @@ impl Controller {
             pins: MODELS[model.min(MODELS.len() - 1)].1.to_vec(),
             order: 1,
             enabled: true,
+            model: MODELS[model.min(MODELS.len() - 1)].0.into(),
         }
+    }
+
+    /// Nom du modèle à afficher : celui choisi, sinon celui dont les pins sont les mêmes.
+    pub fn model_name(&self) -> Option<&'static str> {
+        MODELS
+            .iter()
+            .find(|(name, _)| *name == self.model)
+            .or_else(|| MODELS.iter().find(|(_, pins)| *pins == self.pins.as_slice()))
+            .map(|(name, _)| *name)
     }
 }
 
@@ -165,6 +183,9 @@ pub enum FixtureKind {
     Strip,
     /// Anneau (rayon = `size[0]`), à plat face à la salle.
     Ring,
+    /// Arche : moitié haute d'un anneau (rayon = `size[0]`), posée sur ses deux pieds, face à la salle.
+    /// `pos` est le milieu entre les deux pieds ; les LEDs vont du pied gauche au pied droit.
+    Arch,
     /// Matrice (largeur × hauteur = `size`, `cols` × `rows` LEDs).
     Matrix,
     /// Spirale autour d'un axe vertical (rayon = `size[0]`, hauteur = `size[1]`, `turns` tours).
@@ -174,10 +195,11 @@ pub enum FixtureKind {
 }
 
 impl FixtureKind {
-    pub const ALL: [FixtureKind; 6] = [
+    pub const ALL: [FixtureKind; 7] = [
         FixtureKind::Column,
         FixtureKind::Strip,
         FixtureKind::Ring,
+        FixtureKind::Arch,
         FixtureKind::Matrix,
         FixtureKind::Spiral,
         FixtureKind::Path,
@@ -188,6 +210,7 @@ impl FixtureKind {
             FixtureKind::Column => "Colonne",
             FixtureKind::Strip => "Bande",
             FixtureKind::Ring => "Anneau",
+            FixtureKind::Arch => "Arche",
             FixtureKind::Matrix => "Matrice",
             FixtureKind::Spiral => "Spirale",
             FixtureKind::Path => "Tracé libre",
@@ -262,6 +285,7 @@ impl Fixture {
             FixtureKind::Column => base,
             FixtureKind::Strip => Self { pos: [-1.0, 1.0, 2.0], size: [2.0, 1.0], count: 60, ..base },
             FixtureKind::Ring => Self { pos: [0.0, 1.5, 2.0], size: [0.5, 1.0], count: 48, ..base },
+            FixtureKind::Arch => Self { pos: [0.0, 0.0, 2.0], size: [1.0, 1.0], count: 60, ..base },
             FixtureKind::Matrix => Self { pos: [0.0, 1.5, 2.0], size: [1.0, 1.0], ..base },
             FixtureKind::Spiral => Self { size: [0.4, 2.0], count: 150, ..base },
             FixtureKind::Path => Self { count: 60, ..base },
@@ -285,6 +309,13 @@ impl Fixture {
             FixtureKind::Ring => (0..n)
                 .map(|i| {
                     let a = i as f32 / n as f32 * std::f32::consts::TAU;
+                    [a.sin() * self.size[0], a.cos() * self.size[0], 0.0]
+                })
+                .collect(),
+            // Demi-cercle du pied gauche (-90°) au pied droit (+90°), en passant par le sommet.
+            FixtureKind::Arch => (0..n)
+                .map(|i| {
+                    let a = (step(i) - 0.5) * std::f32::consts::PI;
                     [a.sin() * self.size[0], a.cos() * self.size[0], 0.0]
                 })
                 .collect(),
@@ -580,6 +611,106 @@ pub fn move_block<T>(v: &mut Vec<T>, items: &[usize], at: usize) -> usize {
         v.insert(target + k, item);
     }
     target
+}
+
+/// Rang de chaque élément dans les scénarios, et nombre de rangs : les groupes qui ont des
+/// bandeaux, dans leur ordre, puis chaque élément sans groupe comme son propre groupe. Un
+/// groupe vide ne compte pas (pas de trou dans une vague) ; un élément sans groupe joue quand
+/// même (avant, il restait noir dès qu'un groupe existait).
+pub fn scenario_slots(setup: &LedSetup) -> (Vec<usize>, usize) {
+    let mut n = 0;
+    let mut of_group: HashMap<u32, usize> = HashMap::new();
+    for g in &setup.groups {
+        if setup.fixtures.iter().any(|f| f.group == g.id) {
+            of_group.insert(g.id, n);
+            n += 1;
+        }
+    }
+    let slots = setup
+        .fixtures
+        .iter()
+        .map(|f| match of_group.get(&f.group) {
+            Some(&s) => s,
+            None => {
+                n += 1;
+                n - 1
+            }
+        })
+        .collect();
+    (slots, n.max(1))
+}
+
+/// Parties d'une scène à importer d'un autre projet.
+#[derive(Clone, Copy, Debug)]
+pub struct ImportParts {
+    pub fixtures: bool,
+    pub decor: bool,
+    pub dmx: bool,
+    pub lasers: bool,
+}
+
+/// Bilan d'un import : éléments LED ajoutés (id), et nombre d'objets ajoutés.
+#[derive(Clone, Debug, Default)]
+pub struct Imported {
+    pub fixtures: Vec<u32>,
+    pub surfaces: usize,
+    pub dmx: usize,
+    pub lasers: usize,
+    pub controllers: usize,
+}
+
+/// Reporte sur `to` ce qui a changé de `before` à `after` (réglage modifié sur plusieurs
+/// éléments choisis ensemble). Mêmes valeurs pour les réglages ; même déplacement pour la
+/// position. Le nom et le tracé restent propres à chaque élément.
+pub fn spread_change(before: &Fixture, after: &Fixture, to: &mut Fixture) {
+    macro_rules! same {
+        ($($field:ident),*) => {$(
+            if after.$field != before.$field {
+                to.$field = after.$field.clone();
+            }
+        )*};
+    }
+    same!(kind, rot, count, size, cols, rows, serpentine, turns, closed, controller, output, reverse, group, set);
+    for k in 0..3 {
+        to.pos[k] += after.pos[k] - before.pos[k];
+    }
+}
+
+/// Compare deux noms en ordre naturel : les nombres sont comparés par valeur (« 2 » avant
+/// « 10 »), le texte sans tenir compte des majuscules ni des espaces en trop autour.
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (mut x, mut y) = (a.trim().chars().peekable(), b.trim().chars().peekable());
+    loop {
+        match (x.peek().copied(), y.peek().copied()) {
+            (None, None) => return a.cmp(b),
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
+                let mut n = String::new();
+                while let Some(c) = x.next_if(char::is_ascii_digit) {
+                    n.push(c);
+                }
+                let mut m = String::new();
+                while let Some(d) = y.next_if(char::is_ascii_digit) {
+                    m.push(d);
+                }
+                let (n, m) = (n.trim_start_matches('0'), m.trim_start_matches('0'));
+                let o = n.len().cmp(&m.len()).then_with(|| n.cmp(m));
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+            (Some(c), Some(d)) => {
+                let o = c.to_lowercase().cmp(d.to_lowercase());
+                if o != Ordering::Equal {
+                    return o;
+                }
+                x.next();
+                y.next();
+            }
+        }
+    }
 }
 
 /// Point local `p` d'un objet posé en `pos`, orienté selon `rot` (degrés), dans la salle.
@@ -1790,17 +1921,22 @@ pub struct SoundReact {
     pub flash: f32,
     /// Les basses (le kick) plutôt que tout le son.
     pub bass: bool,
+    /// Réaction au son allumée (éteinte : le son n'agit plus, les réglages sont gardés).
+    pub on: bool,
 }
 
 impl Default for SoundReact {
     fn default() -> Self {
-        Self { follow: 0.0, flash: 0.0, bass: true }
+        Self { follow: 0.0, flash: 0.0, bass: true, on: true }
     }
 }
 
 impl SoundReact {
     /// Facteur de luminosité pour ce niveau et cette enveloppe de temps.
     pub fn factor(&self, m: &Music) -> f32 {
+        if !self.on {
+            return 1.0;
+        }
         let lv = if self.bass { m.bass } else { m.level }.clamp(0.0, 1.0);
         let follow = 1.0 - self.follow.clamp(0.0, 1.0) * (1.0 - lv);
         let flash = 1.0 - self.flash.clamp(0.0, 1.0) * (1.0 - m.env.clamp(0.0, 1.0));
@@ -1823,11 +1959,21 @@ pub struct GroupEffect {
     pub sound: bool,
     /// Sortie suivie (image, couleur de la vidéo) ; aucune : celle de l'effet général.
     pub output: Option<usize>,
+    /// Palette du scénario du groupe (automatique : celle de l'effet général).
+    pub palette: Palette,
 }
 
 impl Default for GroupEffect {
     fn default() -> Self {
-        Self { source: Source::Video, scenario: ScenarioKind::Wave, color: [255, 120, 0], brightness: 1.0, sound: true, output: None }
+        Self {
+            source: Source::Video,
+            scenario: ScenarioKind::Wave,
+            color: [255, 120, 0],
+            brightness: 1.0,
+            sound: true,
+            output: None,
+            palette: Palette::Auto,
+        }
     }
 }
 
@@ -1850,10 +1996,38 @@ pub enum ScenarioKind {
     Sparkles,
     /// Vumètre arc-en-ciel depuis le milieu des bandeaux, au son.
     Sound,
+    /// Flammes qui montent du bas des bandeaux.
+    Fire,
+    /// Météore : tête brillante et traîne qui s'effiloche.
+    Meteor,
+    /// LEDs qui s'allument et s'éteignent doucement au hasard.
+    Twinkle,
+    /// Tout respire lentement.
+    Breathe,
+    /// Point qui fait l'aller-retour le long des bandeaux.
+    Scanner,
+    /// Une LED sur trois qui défile (enseigne de théâtre).
+    TheaterChase,
+    /// Ondes qui s'élargissent depuis un point au hasard.
+    Ripple,
+    /// Plasma : couleurs qui se mêlent en continu.
+    Plasma,
+    /// Dégradé de la palette qui défile.
+    Gradient,
+    /// Balles qui rebondissent dans les bandeaux.
+    Bounce,
+    /// Gouttes qui tombent du haut des bandeaux.
+    Rain,
+    /// Éclairs au hasard.
+    Lightning,
+    /// Flash blanc sur chaque temps.
+    Strobe,
+    /// Tout le bandeau pulse avec le son (ou le tempo).
+    Pulse,
 }
 
 impl ScenarioKind {
-    pub const ALL: [ScenarioKind; 8] = [
+    pub const ALL: [ScenarioKind; 22] = [
         ScenarioKind::Sequence,
         ScenarioKind::HeartBeat,
         ScenarioKind::Wave,
@@ -1862,7 +2036,26 @@ impl ScenarioKind {
         ScenarioKind::Comets,
         ScenarioKind::Sparkles,
         ScenarioKind::Sound,
+        ScenarioKind::Fire,
+        ScenarioKind::Meteor,
+        ScenarioKind::Twinkle,
+        ScenarioKind::Breathe,
+        ScenarioKind::Scanner,
+        ScenarioKind::TheaterChase,
+        ScenarioKind::Ripple,
+        ScenarioKind::Plasma,
+        ScenarioKind::Gradient,
+        ScenarioKind::Bounce,
+        ScenarioKind::Rain,
+        ScenarioKind::Lightning,
+        ScenarioKind::Strobe,
+        ScenarioKind::Pulse,
     ];
+
+    /// Effets qui clignotent fort : jamais tirés au hasard par l'enchaînement.
+    pub fn harsh(self) -> bool {
+        matches!(self, ScenarioKind::Strobe | ScenarioKind::Lightning)
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -1874,6 +2067,20 @@ impl ScenarioKind {
             ScenarioKind::Comets => "Comètes (de bandeau en bandeau)",
             ScenarioKind::Sparkles => "Étincelles",
             ScenarioKind::Sound => "Vumètre (son)",
+            ScenarioKind::Fire => "Feu",
+            ScenarioKind::Meteor => "Météore",
+            ScenarioKind::Twinkle => "Scintillement",
+            ScenarioKind::Breathe => "Respiration",
+            ScenarioKind::Scanner => "Scanner (va-et-vient)",
+            ScenarioKind::TheaterChase => "Chenillard théâtre",
+            ScenarioKind::Ripple => "Ondes",
+            ScenarioKind::Plasma => "Plasma",
+            ScenarioKind::Gradient => "Dégradé défilant",
+            ScenarioKind::Bounce => "Balles rebondissantes",
+            ScenarioKind::Rain => "Pluie",
+            ScenarioKind::Lightning => "Éclairs",
+            ScenarioKind::Strobe => "Stroboscope (sur les temps)",
+            ScenarioKind::Pulse => "Pulsation (son)",
         }
     }
 }
@@ -1891,11 +2098,13 @@ pub struct ScenarioSettings {
     pub chain_secs: f32,
     /// Comètes en même temps.
     pub comets: u32,
+    /// Palette de couleurs des scénarios.
+    pub palette: Palette,
 }
 
 impl Default for ScenarioSettings {
     fn default() -> Self {
-        Self { kind: ScenarioKind::Sequence, speed: 1.0, sync: true, chain: false, chain_secs: 30.0, comets: 4 }
+        Self { kind: ScenarioKind::Sequence, speed: 1.0, sync: true, chain: false, chain_secs: 30.0, comets: 4, palette: Palette::Auto }
     }
 }
 
@@ -2029,12 +2238,40 @@ pub struct Music {
 
 /// Couleur d'une LED dans un scénario : groupe `g` sur `n`, position `u` (0-1) le long de son
 /// bandeau, numéro de LED `id` (pour le hasard), temps `t` (en temps musicaux), heure `secs`.
-fn scenario_color(sc: &ScenarioSettings, kind: ScenarioKind, g: usize, n: usize, u: f32, id: u32, t: f32, secs: f32, level: f32) -> [f32; 3] {
-    use std::f32::consts::TAU;
+/// Couleur d'une LED dans un scénario. `g` : rang du groupe sur `n` ; `u` : position le long
+/// du bandeau (0 : début, 1 : fin) ; `id` : identifiant de la LED (élément << 16 | rang) ;
+/// `t` : temps en battements (vitesse comprise) ; `secs` : temps réel ; `level` : niveau du son.
+#[allow(clippy::too_many_arguments)]
+fn scenario_color(
+    sc: &ScenarioSettings,
+    kind: ScenarioKind,
+    palette: Palette,
+    g: usize,
+    n: usize,
+    u: f32,
+    id: u32,
+    t: f32,
+    secs: f32,
+    level: f32,
+) -> [f32; 3] {
+    use std::f32::consts::{PI, TAU};
     let gf = g as f32;
     let nf = n.max(1) as f32;
-    let pal = GROUP_COLORS[g % GROUP_COLORS.len()].map(f32::from);
+    let auto = palette == Palette::Auto;
+    // Couleur du groupe : la sienne, ou sa place dans le dégradé de la palette.
+    let pal = if auto { GROUP_COLORS[g % GROUP_COLORS.len()].map(f32::from) } else { palette.at(if n > 1 { gf / (nf - 1.0) } else { 0.5 }) };
+    // Couleur qui défile (arc-en-ciel, ou la palette en aller-retour).
+    let col = |x: f32| if auto { hue(x) } else { palette.cycle(x * 2.0) };
     let scale = |c: [f32; 3], b: f32| c.map(|v| v * b.clamp(0.0, 1.0));
+    let spd = sc.speed.max(0.05);
+    // Bruit lisse dans le temps, propre à chaque LED (0-1).
+    let smooth = |seed: u32, x: f32| {
+        let (k, f) = (x.floor(), x.fract());
+        let (a, b) = (hash01(seed, k as u32, 11), hash01(seed, k as u32 + 1, 11));
+        let f = f * f * (3.0 - 2.0 * f);
+        a + (b - a) * f
+    };
+    let idx = id & 0xFFFF;
     // Éclat bref : montée rapide juste avant `c`, puis retombée.
     let pulse = |x: f32, c: f32, a: f32| {
         if x >= c {
@@ -2069,9 +2306,9 @@ fn scenario_color(sc: &ScenarioSettings, kind: ScenarioKind, g: usize, n: usize,
         }
         ScenarioKind::WaveColors => {
             let b = (0.5 + 0.5 * ((t * 0.5 - gf / nf) * TAU).sin()).powf(1.5);
-            scale(hue(gf / nf * 0.4 + t * 0.05), b)
+            scale(col(gf / nf * 0.4 + t * 0.05), b)
         }
-        ScenarioKind::Rainbow => hue(u * 0.5 + gf * 0.07 - t * 0.25),
+        ScenarioKind::Rainbow => col(u * 0.5 + gf * 0.07 - t * 0.25),
         ScenarioKind::Comets => {
             // Chaque comète parcourt les groupes dans l'ordre, un bandeau dans un sens, le suivant dans l'autre.
             let k_n = sc.comets.clamp(1, 32);
@@ -2084,7 +2321,7 @@ fn scenario_color(sc: &ScenarioSettings, kind: ScenarioKind, g: usize, n: usize,
                 }
                 let cu = if cg % 2 == 1 { 1.0 - pos.fract() } else { pos.fract() };
                 let b = (-((u - cu) / 0.035).powi(2)).exp();
-                let c = scale(hue(k as f32 / k_n as f32), b);
+                let c = scale(col(k as f32 / k_n as f32), b);
                 for i in 0..3 {
                     best[i] = best[i].max(c[i]);
                 }
@@ -2093,14 +2330,129 @@ fn scenario_color(sc: &ScenarioSettings, kind: ScenarioKind, g: usize, n: usize,
         }
         ScenarioKind::Sparkles => {
             let frame = (secs * 20.0 * sc.speed.max(0.1)) as u32;
-            if hash01(id, frame, 77) < 0.08 { [255.0; 3] } else { [0.0; 3] }
+            if hash01(id, frame, 77) < 0.08 {
+                if auto { [255.0; 3] } else { palette.at(hash01(id, frame, 78)) }
+            } else {
+                [0.0; 3]
+            }
         }
         ScenarioKind::Sound => {
             // Sans son, le tempo donne le niveau.
             let lv = level.max((-(t.fract()) * 4.0).exp() * 0.8);
             let h = lv * (0.4 + 0.6 * (gf + 1.0) / nf);
             let d = (u - 0.5).abs() * 2.0;
-            if d <= h { hue(d * 0.6 + secs * 0.1) } else { [0.0; 3] }
+            if d <= h { col(d * 0.6 + secs * 0.1) } else { [0.0; 3] }
+        }
+        ScenarioKind::Fire => {
+            // Chaleur forte en bas, qui faiblit en montant et vacille.
+            let flicker = smooth(id, secs * 7.0 * spd) - 0.5;
+            let rise = smooth(g as u32 + 1000, secs * 2.0 * spd) * 0.25;
+            let heat = ((1.0 - u) * 1.05 + rise - 0.15 + flicker * 0.55).clamp(0.0, 1.0);
+            let c = if auto { Palette::Fire.at(heat) } else { palette.at(heat) };
+            scale(c, heat.powf(0.6))
+        }
+        ScenarioKind::Meteor => {
+            // Tête qui descend le bandeau, traîne qui s'effiloche au hasard.
+            let head = (t * 0.25 + gf * 0.137).fract() * 1.4 - 0.2;
+            let d = head - u;
+            if !(0.0..0.4).contains(&d) {
+                return [0.0; 3];
+            }
+            if d < 0.025 {
+                return [255.0, 245.0, 230.0];
+            }
+            let decay = (1.0 - d / 0.4).powi(2) * (0.55 + 0.45 * hash01(id, (secs * 12.0) as u32, 5));
+            scale(col(gf / nf + secs * 0.03), decay)
+        }
+        ScenarioKind::Twinkle => {
+            // Chaque LED a son cycle ; une sur trois environ s'allume à chaque cycle.
+            let period = 2.5 / spd;
+            let x = secs / period + hash01(id, 1, 5);
+            let cycle = x.floor() as u32;
+            if hash01(id, cycle, 6) > 0.35 {
+                return [0.0; 3];
+            }
+            let b = (x.fract() * PI).sin().powi(2);
+            let c = if auto { hue(hash01(id, cycle, 7)) } else { palette.at(hash01(id, cycle, 7)) };
+            scale(c, b)
+        }
+        ScenarioKind::Breathe => {
+            // Inspiration et expiration sur quatre temps.
+            let b = 0.12 + 0.88 * (0.5 - 0.5 * (t / 4.0 * TAU).cos());
+            scale(pal, b)
+        }
+        ScenarioKind::Scanner => {
+            // Aller-retour, décalé d'un groupe à l'autre.
+            let x = (t * 0.5 + gf * 0.12).rem_euclid(2.0);
+            let pos = if x > 1.0 { 2.0 - x } else { x };
+            let b = (-((u - pos) / 0.06).powi(2)).exp();
+            scale(pal, b)
+        }
+        ScenarioKind::TheaterChase => {
+            // Une LED sur trois, qui avance de une à chaque quart de temps.
+            let step = (t * 4.0).floor() as i64;
+            if (idx as i64 + step).rem_euclid(3) == 0 { col(gf / nf + t * 0.02) } else { [0.0; 3] }
+        }
+        ScenarioKind::Ripple => {
+            // Une onde par groupe et par paire de temps, depuis un point au hasard.
+            let cycle = (t / 2.0).floor() as u32;
+            let age = (t / 2.0).fract();
+            let centre = hash01(g as u32, cycle, 4);
+            let ring = ((u - centre).abs() - age * 0.8) / 0.045;
+            let b = (-ring * ring).exp() * (1.0 - age);
+            scale(col(hash01(g as u32, cycle, 8)), b)
+        }
+        ScenarioKind::Plasma => {
+            let s = secs * spd;
+            let v = (u * 6.0 + s).sin() + (gf * 1.3 + s * 0.7).sin() + ((u + gf * 0.2) * 4.0 - s * 1.3).sin();
+            col(v / 6.0 + 0.5)
+        }
+        ScenarioKind::Gradient => col(u * 0.7 + gf / nf * 0.3 - t * 0.1),
+        ScenarioKind::Bounce => {
+            // Trois balles par groupe, chacune à sa cadence ; `u` est la hauteur.
+            let mut best = [0.0f32; 3];
+            for k in 0..3u32 {
+                let period = (1.1 + 0.35 * k as f32) / spd;
+                let ph = (secs / period + hash01(g as u32, k, 2)).fract();
+                let h = 4.0 * ph * (1.0 - ph);
+                let b = (-((u - h) / 0.035).powi(2)).exp();
+                let c = scale(col(k as f32 / 3.0 + gf * 0.1), b);
+                for i in 0..3 {
+                    best[i] = best[i].max(c[i]);
+                }
+            }
+            best
+        }
+        ScenarioKind::Rain => {
+            // Gouttes qui tombent, avec une courte traîne au-dessus.
+            let mut best = 0.0f32;
+            for k in 0..3u32 {
+                let pos = 1.0 - (secs * 0.6 * spd + hash01(g as u32, k, 3)).fract() * 1.2;
+                let d = u - pos;
+                if (0.0..0.15).contains(&d) {
+                    best = best.max((1.0 - d / 0.15).powi(2));
+                }
+            }
+            let c = if auto { [70.0, 150.0, 255.0] } else { pal };
+            scale(c, best)
+        }
+        ScenarioKind::Lightning => {
+            // De temps en temps, un groupe s'éclaire en quelques coups rapides.
+            let slot = (secs * 1.5 * spd).floor() as u32;
+            let inside = (secs * 1.5 * spd).fract();
+            if hash01(g as u32, slot, 9) > 0.3 || inside > 0.35 {
+                return [0.0; 3];
+            }
+            let strike = hash01(g as u32, (secs * 25.0) as u32, 10) < 0.55;
+            if strike { if auto { [210.0, 220.0, 255.0] } else { pal } } else { [0.0; 3] }
+        }
+        ScenarioKind::Strobe => {
+            if t.fract() < 0.1 { if auto { [255.0; 3] } else { pal } } else { [0.0; 3] }
+        }
+        ScenarioKind::Pulse => {
+            // Sans son, le tempo donne la pulsation.
+            let lv = level.max((-(t.fract()) * 5.0).exp() * 0.9);
+            scale(col(gf / nf + secs * 0.05 + lv * 0.2), lv.powf(0.8))
         }
     }
 }
@@ -2197,6 +2549,120 @@ impl LedSetup {
 
     pub fn next_fixture_id(&self) -> u32 {
         self.fixtures.iter().map(|f| f.id).max().unwrap_or(0) + 1
+    }
+
+    /// Ajoute à cette scène une partie de la scène d'un autre projet (« un bout de projet dans
+    /// un projet global »). Les identifiants sont renumérotés ; un contrôleur de même adresse
+    /// (ou de même nom, sans adresse) et un groupe de bandeaux de même nom sont repris tels
+    /// quels, les autres sont ajoutés ; les groupes d'objets suivent leurs membres.
+    pub fn import_from(&mut self, other: &LedSetup, parts: ImportParts) -> Imported {
+        let mut out = Imported::default();
+        let mut sets: HashMap<u32, u32> = HashMap::new();
+        let mut ctrls: HashMap<u32, u32> = HashMap::new();
+        let mut groups: HashMap<u32, u32> = HashMap::new();
+        if parts.fixtures {
+            for f in &other.fixtures {
+                let mut f = f.clone();
+                f.id = self.next_fixture_id();
+                f.controller = self.import_controller(other, f.controller, &mut ctrls, &mut out);
+                f.group = self.import_group(other, f.group, &mut groups);
+                f.set = self.import_set(other, f.set, &mut sets);
+                out.fixtures.push(f.id);
+                self.fixtures.push(f);
+            }
+        }
+        if parts.decor {
+            for s in &other.surfaces {
+                let mut s = s.clone();
+                s.id = self.next_surface_id();
+                s.set = self.import_set(other, s.set, &mut sets);
+                self.surfaces.push(s);
+                out.surfaces += 1;
+            }
+        }
+        if parts.dmx {
+            for d in &other.dmx {
+                let mut d = d.clone();
+                d.id = self.next_dmx_id();
+                d.set = self.import_set(other, d.set, &mut sets);
+                self.dmx.push(d);
+                out.dmx += 1;
+            }
+        }
+        if parts.lasers {
+            for l in &other.lasers {
+                let mut l = l.clone();
+                l.id = self.lasers.iter().map(|l| l.id).max().unwrap_or(0) + 1;
+                l.set = self.import_set(other, l.set, &mut sets);
+                self.lasers.push(l);
+                out.lasers += 1;
+            }
+        }
+        out
+    }
+
+    fn import_set(&mut self, other: &LedSetup, id: u32, map: &mut HashMap<u32, u32>) -> u32 {
+        let Some(g) = other.sets.iter().find(|g| g.id == id) else { return 0 };
+        if let Some(&n) = map.get(&id) {
+            return n;
+        }
+        let n = self.next_set_id();
+        self.sets.push(LedGroup { id: n, ..g.clone() });
+        map.insert(id, n);
+        n
+    }
+
+    fn import_group(&mut self, other: &LedSetup, id: u32, map: &mut HashMap<u32, u32>) -> u32 {
+        let Some(g) = other.groups.iter().find(|g| g.id == id) else { return 0 };
+        if let Some(&n) = map.get(&id) {
+            return n;
+        }
+        let n = match self.groups.iter().find(|h| h.name.trim().eq_ignore_ascii_case(g.name.trim())) {
+            Some(h) => h.id,
+            None => {
+                let n = self.next_group_id();
+                self.groups.push(LedGroup { id: n, ..g.clone() });
+                n
+            }
+        };
+        map.insert(id, n);
+        n
+    }
+
+    fn import_controller(&mut self, other: &LedSetup, id: u32, map: &mut HashMap<u32, u32>, out: &mut Imported) -> u32 {
+        let Some(c) = other.controllers.iter().find(|c| c.id == id) else { return 0 };
+        if let Some(&n) = map.get(&id) {
+            return n;
+        }
+        let host = c.host.trim();
+        let same = self.controllers.iter().find(|h| {
+            if host.is_empty() { h.host.trim().is_empty() && h.name.trim() == c.name.trim() } else { h.host.trim() == host }
+        });
+        let n = match same {
+            Some(h) => h.id,
+            None => {
+                let n = self.next_controller_id();
+                self.controllers.push(Controller { id: n, ..c.clone() });
+                out.controllers += 1;
+                n
+            }
+        };
+        map.insert(id, n);
+        n
+    }
+
+    /// Le contrôleur `c` reçoit les couleurs en direct : son interrupteur est sur ON, ou c'est
+    /// le seul contrôleur (son interrupteur n'est alors pas affiché : il ne peut pas rester éteint).
+    pub fn receives(&self, c: &Controller) -> bool {
+        c.enabled || self.controllers.len() == 1
+    }
+
+    /// Range les éléments selon leur nom, en ordre naturel (« Colonne 2 » avant « Colonne 10 »).
+    /// Le tri est stable : des noms identiques gardent leur ordre. Renvoie vrai si l'ordre a changé.
+    pub fn sort_fixtures_by_name(&mut self) -> bool {
+        let before: Vec<u32> = self.fixtures.iter().map(|f| f.id).collect();
+        self.fixtures.sort_by(|a, b| natural_cmp(&a.name, &b.name));
+        self.fixtures.iter().map(|f| f.id).ne(before)
     }
 
     pub fn next_set_id(&self) -> u32 {
@@ -2612,20 +3078,18 @@ pub fn colors(
     flash: Option<(usize, f32)>,
     music: Music,
 ) -> Vec<[u8; 3]> {
-    // Scénarios : rang du groupe de chaque élément (sans groupes : un groupe par élément).
-    let group_of: Vec<Option<usize>> = if setup.groups.is_empty() {
-        (0..setup.fixtures.len()).map(Some).collect()
-    } else {
-        setup.fixtures.iter().map(|f| setup.groups.iter().position(|g| g.id == f.group)).collect()
-    };
-    let n_groups = if setup.groups.is_empty() { setup.fixtures.len() } else { setup.groups.len() };
+    // Scénarios : rang du groupe de chaque élément.
+    let (slots, n_groups) = scenario_slots(setup);
+    let group_of: Vec<Option<usize>> = slots.into_iter().map(Some).collect();
     let sc = &setup.scenario;
     let t_sc = if sc.sync { music.beat } else { time * 2.0 } * sc.speed;
     // Enchaînement : un scénario tiré au hasard par tranche de temps, avec un fondu d'une seconde.
     let (kind, fade) = if sc.chain {
         let secs = sc.chain_secs.max(3.0);
         let block = (time / secs).floor() as u32;
-        let k = ScenarioKind::ALL[(hash01(block, 3, 9) * ScenarioKind::ALL.len() as f32) as usize % ScenarioKind::ALL.len()];
+        // Les effets qui clignotent fort ne sont jamais tirés au hasard.
+        let pool: Vec<ScenarioKind> = ScenarioKind::ALL.into_iter().filter(|k| !k.harsh()).collect();
+        let k = pool[(hash01(block, 3, 9) * pool.len() as f32) as usize % pool.len()];
         let tin = time - block as f32 * secs;
         (k, tin.min(secs - tin).min(1.0).max(0.0))
     } else {
@@ -2669,7 +3133,9 @@ pub fn colors(
                         let id = (l.fixture as u32) << 16 | l.index as u32;
                         // Un groupe qui a son scénario ne suit pas l'enchaînement général.
                         let (k, f) = fx.map_or((kind, fade), |e| (e.scenario, 1.0));
-                        scenario_color(sc, k, g, n_groups, u, id, t_sc, time, music.level).map(|v| v * f)
+                        // Palette du groupe, sinon celle de l'effet général.
+                        let p = fx.map(|e| e.palette).filter(|&p| p != Palette::Auto).unwrap_or(sc.palette);
+                        scenario_color(sc, k, p, g, n_groups, u, id, t_sc, time, music.level).map(|v| v * f)
                     }
                     None => [0.0; 3],
                 },
@@ -2862,8 +3328,7 @@ pub fn http_json(host: &str, path: &str, body: Option<&Value>, timeout: Duration
     );
     s.write_all(req.as_bytes())?;
     s.write_all(payload.as_bytes())?;
-    let mut raw = Vec::new();
-    s.read_to_end(&mut raw).with_context(|| format!("réponse de {host}"))?;
+    let raw = read_http_response(&mut s).with_context(|| format!("réponse de {host}"))?;
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| anyhow!("réponse invalide"))?;
     let head = String::from_utf8_lossy(&raw[..split]).to_lowercase();
     let mut body = raw[split + 4..].to_vec();
@@ -2878,6 +3343,39 @@ pub fn http_json(host: &str, path: &str, body: Option<&Value>, timeout: Duration
         return Ok(Value::Null);
     }
     serde_json::from_slice(&body).context("réponse JSON invalide")
+}
+
+/// Lit une réponse HTTP entière sans attendre que le serveur ferme la connexion : WLED 16
+/// garde la connexion ouverte malgré « Connection: close », et attendre la fin du flux faisait
+/// échouer chaque lecture au bout du délai. On s'arrête dès que le corps annoncé est arrivé
+/// (Content-Length, ou dernier bloc d'une réponse « chunked »), sinon à la fermeture.
+fn read_http_response(s: &mut impl Read) -> std::io::Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        if let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&raw[..split]).to_lowercase();
+            let body = &raw[split + 4..];
+            let length = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok());
+            let done = match length {
+                Some(n) => body.len() >= n,
+                None if head.contains("transfer-encoding: chunked") => body.ends_with(b"0\r\n\r\n"),
+                None => false,
+            };
+            if done {
+                return Ok(raw);
+            }
+        }
+        match s.read(&mut buf) {
+            Ok(0) => return Ok(raw),
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn dechunk(mut b: &[u8]) -> Vec<u8> {
@@ -3014,6 +3512,153 @@ pub fn push_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Donne ses octets puis échoue comme un délai dépassé : une connexion restée ouverte.
+    struct OpenConn(std::io::Cursor<Vec<u8>>);
+    impl std::io::Read for OpenConn {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.read(buf)? {
+                0 => Err(std::io::ErrorKind::TimedOut.into()),
+                n => Ok(n),
+            }
+        }
+    }
+
+    #[test]
+    fn http_response_read_without_waiting_for_close() {
+        let r = b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n{\"a\":1}".to_vec();
+        assert_eq!(read_http_response(&mut OpenConn(std::io::Cursor::new(r.clone()))).unwrap(), r);
+        let c = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"a\":1}\r\n0\r\n\r\n".to_vec();
+        assert_eq!(read_http_response(&mut OpenConn(std::io::Cursor::new(c.clone()))).unwrap(), c);
+        // Sans longueur annoncée : jusqu'à la fermeture.
+        let e = b"HTTP/1.1 200 OK\r\n\r\n{}".to_vec();
+        assert_eq!(read_http_response(&mut std::io::Cursor::new(e.clone())).unwrap(), e);
+    }
+
+    #[test]
+    fn arch_is_upper_half_ring_on_its_feet() {
+        let a = Fixture { pos: [0.0, 0.0, 2.0], size: [1.0, 1.0], count: 61, ..Fixture::new(FixtureKind::Arch, 1, "A".into()) };
+        let p = a.positions();
+        let near = |u: [f32; 3], v: [f32; 3]| u.iter().zip(v).all(|(x, y)| (x - y).abs() < 1e-4);
+        assert!(near(p[0], [-1.0, 0.0, 2.0]), "pied gauche : {:?}", p[0]);
+        assert!(near(p[30], [0.0, 1.0, 2.0]), "sommet : {:?}", p[30]);
+        assert!(near(p[60], [1.0, 0.0, 2.0]), "pied droit : {:?}", p[60]);
+        assert!(p.iter().all(|q| q[1] >= -1e-4));
+    }
+
+    #[test]
+    fn every_scenario_lights_up_with_every_palette() {
+        let sc = ScenarioSettings::default();
+        for kind in ScenarioKind::ALL {
+            for palette in Palette::ALL {
+                let mut lit = false;
+                for step in 0..400 {
+                    let secs = step as f32 * 0.05;
+                    for g in 0..4 {
+                        for i in 0..30u32 {
+                            let u = i as f32 / 29.0;
+                            let c = scenario_color(&sc, kind, palette, g, 4, u, (g as u32) << 16 | i, secs * 2.0, secs, 0.5);
+                            assert!(c.iter().all(|v| v.is_finite() && (-0.01..=255.01).contains(v)), "{} / {} : {c:?}", kind.name(), palette.name());
+                            lit |= c.iter().any(|&v| v > 20.0);
+                        }
+                    }
+                }
+                assert!(lit, "{} / {} n'allume rien", kind.name(), palette.name());
+            }
+        }
+        // L'enchaînement au hasard ne tire jamais le stroboscope ni les éclairs.
+        assert!(ScenarioKind::ALL.iter().filter(|k| k.harsh()).count() == 2);
+    }
+
+    #[test]
+    fn scenario_plays_on_fixtures_without_group() {
+        // Groupes existants mais vides, colonnes sans groupe : chacune a son rang.
+        let mut s = LedSetup::default();
+        s.groups.push(LedGroup { id: 1, name: "rouge".into(), effect: None });
+        s.groups.push(LedGroup { id: 2, name: "vague".into(), effect: None });
+        for id in 1..=3 {
+            s.fixtures.push(Fixture::new(FixtureKind::Column, id, format!("C{id}")));
+        }
+        assert_eq!(scenario_slots(&s), (vec![0, 1, 2], 3));
+        // Un groupe utilisé passe en premier ; les autres suivent.
+        s.fixtures[2].group = 2;
+        s.fixtures[0].group = 2;
+        assert_eq!(scenario_slots(&s), (vec![0, 1, 0], 2));
+        // Et les LEDs s'allument bien en scénario.
+        s.source = Source::Scenario;
+        s.fixtures[0].group = 0;
+        s.fixtures[2].group = 0;
+        let leds = s.leds();
+        let lit = (0..40).any(|k| {
+            let music = Music { beat: k as f32 * 0.25, level: 0.8, env: 0.5, bass: 0.8 };
+            colors(&s, &leds, &VideoIn::default(), k as f32 * 0.25, 1.0, None, music).iter().any(|c| c.iter().any(|&v| v > 0))
+        });
+        assert!(lit, "le scénario doit allumer des LEDs sans groupe");
+    }
+
+    #[test]
+    fn import_merges_another_scene() {
+        // Projet global : un contrôleur, un groupe « rouge », une colonne.
+        let mut global = LedSetup::default();
+        global.controllers[0].host = "192.168.1.99".into();
+        global.groups.push(LedGroup { id: 1, name: "rouge".into(), effect: None });
+        global.fixtures.push(Fixture { group: 1, ..Fixture::new(FixtureKind::Column, 1, "C1".into()) });
+        // Autre projet : même contrôleur (id différent) et un second, groupe « Rouge », un objet groupé.
+        let mut other = LedSetup::default();
+        other.controllers = vec![
+            Controller { host: "192.168.1.99".into(), ..Controller::new(7, "ESP", 0) },
+            Controller { host: "192.168.1.50".into(), ..Controller::new(8, "ESP 2", 0) },
+        ];
+        other.groups.push(LedGroup { id: 5, name: "Rouge".into(), effect: None });
+        other.sets.push(LedGroup { id: 3, name: "Rond".into(), effect: None });
+        other.fixtures.push(Fixture { controller: 7, group: 5, set: 3, ..Fixture::new(FixtureKind::Column, 1, "R1".into()) });
+        other.fixtures.push(Fixture { controller: 8, set: 3, ..Fixture::new(FixtureKind::Column, 2, "R2".into()) });
+        other.surfaces.push(Surface { id: 1, set: 3, ..Surface::default() });
+        let parts = ImportParts { fixtures: true, decor: true, dmx: true, lasers: true };
+        let got = global.import_from(&other, parts);
+        assert_eq!(got.fixtures, [2, 3]);
+        assert_eq!((got.surfaces, got.controllers), (1, 1));
+        let r1 = &global.fixtures[1];
+        assert_eq!((r1.controller, r1.group), (global.controllers[0].id, 1));
+        assert_eq!(global.fixtures[2].controller, global.controllers[1].id);
+        assert_eq!(global.groups.len(), 1);
+        assert_eq!(global.sets.len(), 1);
+        let set = global.sets[0].id;
+        assert!(global.fixtures[1].set == set && global.fixtures[2].set == set && global.surfaces[0].set == set);
+        // Sans le décor : seuls les éléments LED arrivent.
+        let mut g2 = LedSetup::default();
+        let got = g2.import_from(&other, ImportParts { decor: false, ..parts });
+        assert_eq!((got.fixtures.len(), g2.surfaces.len()), (2, 0));
+    }
+
+    #[test]
+    fn change_spreads_to_other_selected_fixtures() {
+        let before = Fixture { group: 1, pos: [1.0, 0.0, 2.0], ..Fixture::new(FixtureKind::Column, 1, "A".into()) };
+        let mut other = Fixture { group: 3, pos: [4.0, 0.0, 5.0], count: 99, ..Fixture::new(FixtureKind::Column, 2, "B".into()) };
+        let after = Fixture { kind: FixtureKind::Strip, group: 2, pos: [1.5, 0.0, 2.0], name: "A2".into(), ..before.clone() };
+        spread_change(&before, &after, &mut other);
+        assert_eq!((other.kind, other.group, other.count), (FixtureKind::Strip, 2, 99));
+        assert_eq!(other.pos, [4.5, 0.0, 5.0]);
+        assert_eq!(other.name, "B");
+    }
+
+    #[test]
+    fn natural_order_of_names() {
+        let mut v = vec!["Colonne 10", "colonne 2", "Colonne 1", "Bandeau", "Colonne 02b", "Colonne 2a"];
+        v.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(v, ["Bandeau", "Colonne 1", "colonne 2", "Colonne 2a", "Colonne 02b", "Colonne 10"]);
+    }
+
+    #[test]
+    fn sort_fixtures_by_name_reports_change() {
+        let mut s = LedSetup::default();
+        for (id, name) in [(1, "C3"), (2, "C1"), (3, "C2")] {
+            s.fixtures.push(Fixture::new(FixtureKind::Column, id, name.into()));
+        }
+        assert!(s.sort_fixtures_by_name());
+        assert_eq!(s.fixtures.iter().map(|f| f.id).collect::<Vec<_>>(), [2, 3, 1]);
+        assert!(!s.sort_fixtures_by_name());
+    }
 
     #[test]
     fn ddp_splits_and_pushes_last() {
@@ -3200,14 +3845,17 @@ mod tests {
 
     #[test]
     fn leds_follow_the_sound() {
-        let r = SoundReact { follow: 1.0, flash: 0.0, bass: true };
+        let r = SoundReact { follow: 1.0, flash: 0.0, bass: true, on: true };
         let quiet = Music { bass: 0.1, ..Music::default() };
         let loud = Music { bass: 0.9, ..Music::default() };
         assert!(r.factor(&quiet) < 0.2 && r.factor(&loud) > 0.8);
-        let f = SoundReact { follow: 0.0, flash: 1.0, bass: true };
+        let f = SoundReact { follow: 0.0, flash: 1.0, bass: true, on: true };
         assert!(f.factor(&Music { env: 1.0, ..Music::default() }) > 0.99);
         assert!(f.factor(&Music { env: 0.0, ..Music::default() }) < 0.01);
         assert!((SoundReact::default().factor(&quiet) - 1.0).abs() < 1e-6);
+        // Éteinte : plus d'effet du son, réglages gardés.
+        let off = SoundReact { on: false, ..r };
+        assert!((off.factor(&quiet) - 1.0).abs() < 1e-6);
     }
 
     #[test]

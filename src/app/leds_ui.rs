@@ -60,6 +60,12 @@ enum SketchGrab {
 pub(super) struct LedRuntime {
     /// Les couleurs partent vers les WLED. Coupé au lancement : on teste d'abord dans le simulateur.
     pub(super) live: bool,
+    /// Ambiance maintenue sur l'installation en simulation : copie de l'installation au moment
+    /// où l'envoi en direct a été coupé, et ses LEDs. Les WLED continuent de la jouer (sans
+    /// coupure) pendant qu'on modifie la scène dans le simulateur.
+    held: Option<(Box<LedSetup>, Vec<Led>)>,
+    /// `live` à l'image précédente, pour voir le passage du direct à la simulation.
+    was_live: bool,
     pub(super) sender: leds::Sender,
     /// Image de la sortie lue sur le GPU (remplie par le rendu).
     pub(super) frames: HashMap<usize, Arc<Mutex<leds::Frame>>>,
@@ -87,6 +93,13 @@ pub(super) struct LedRuntime {
     anchor: Option<usize>,
     /// Glisser-déposer en cours dans une liste (0 : bandeaux, 1 : groupes), rangs glissés.
     list_drag: Option<(u8, Vec<usize>)>,
+    /// Ranger les éléments LED par nom à la fin de l'image (bouton, ou renommage avec le tri auto).
+    sort_req: bool,
+    /// « Intégrer un projet existant » : fenêtre de choix ouverte (projet lu, parties à importer).
+    import: Option<ImportDialog>,
+    import_req: bool,
+    /// Le nom de l'élément choisi a été modifié depuis que le champ a pris la main.
+    renamed: bool,
     /// Contrôleurs (id) des bandes des chips : côté gauche, côté droit.
     chips_ctrl: [u32; 2],
     /// Planche 2D : forme en cours, demande venue du panneau (Some(None) : nouvelle forme,
@@ -143,6 +156,8 @@ impl Default for LedRuntime {
     fn default() -> Self {
         Self {
             live: false,
+            held: None,
+            was_live: false,
             sender: leds::Sender::new(),
             frames: HashMap::new(),
             cache_of: None,
@@ -160,6 +175,10 @@ impl Default for LedRuntime {
             marquee: None,
             anchor: None,
             list_drag: None,
+            sort_req: false,
+            import: None,
+            import_req: false,
+            renamed: false,
             chips_ctrl: [0, 0],
             sketch: Sketch::default(),
             sketch_req: None,
@@ -289,7 +308,9 @@ impl OzApp {
             Some(e) => e.1 = e.1.max(w),
             None => need.push((k, w)),
         };
-        if !setup.fixtures.is_empty() && uses_video && (self.led.live || tab || self.shown_view() != LedView::Output) {
+        // L'ambiance maintenue sur l'installation peut suivre la vidéo, elle aussi.
+        let held = self.led.held.is_some() && !self.led.live;
+        if (!setup.fixtures.is_empty() && uses_video && (self.led.live || tab || self.shown_view() != LedView::Output)) || held {
             for k in self.video_outputs() {
                 add(k, 192);
             }
@@ -306,13 +327,15 @@ impl OzApp {
         need
     }
 
-    /// Sorties suivies par les LEDs : celle de l'effet général, et celles choisies par des groupes.
+    /// Sorties suivies par les LEDs : celle de l'effet général, et celles choisies par des groupes
+    /// (de l'installation en cours, et de l'ambiance maintenue sur l'installation s'il y en a une).
     fn video_outputs(&self) -> Vec<usize> {
         let n = self.project.outputs.len().max(1);
-        let l = &self.project.leds;
-        let mut v = vec![l.video_output.min(n - 1)];
-        for e in l.groups.iter().filter_map(|g| g.effect.as_ref()) {
-            if let Some(k) = e.output {
+        let held = self.led.held.as_ref().filter(|_| !self.led.live).map(|h| &*h.0);
+        let mut v: Vec<usize> = Vec::new();
+        for l in std::iter::once(&self.project.leds).chain(held) {
+            let groups = l.groups.iter().filter_map(|g| g.effect.as_ref()?.output);
+            for k in std::iter::once(l.video_output).chain(groups) {
                 if !v.contains(&k.min(n - 1)) {
                     v.push(k.min(n - 1));
                 }
@@ -362,12 +385,24 @@ impl OzApp {
         }
 
         self.refresh_led_cache();
+        // Passage du direct à la simulation : l'installation garde l'ambiance qu'elle jouait
+        // (copie de l'installation à cet instant), sans coupure, pendant qu'on modifie la scène.
+        // Le direct rétabli envoie la scène modifiée.
+        if self.led.live {
+            self.led.held = None;
+        } else if self.led.was_live && !self.project.leds.fixtures.is_empty() {
+            let setup = self.project.leds.clone();
+            let leds = setup.leds();
+            self.led.held = Some((Box::new(setup), leds));
+        }
+        self.led.was_live = self.led.live;
         let now = self.clock();
         if self.led.flash.is_some_and(|(_, t)| now - t > FLASH_SECS) {
             self.led.flash = None;
         }
         let flash = self.led.flash.map(|(f, t)| (f, (now - t) as f32));
         let level = 1.0 - self.blackout_level;
+        let mut held_colors: Option<Vec<[u8; 3]>> = None;
         self.led.colors = {
             // Sorties suivies : celle de l'effet général et celles des groupes.
             let main = self.project.leds.video_output.min(self.project.outputs.len().max(1) - 1);
@@ -391,7 +426,12 @@ impl OzApp {
                 env: self.rhythm.pulse.env,
                 bass: self.rhythm.pulse.bass,
             };
-            leds::colors(&self.project.leds, &self.led.leds, &video, now as f32, level, flash, music)
+            let colors = leds::colors(&self.project.leds, &self.led.leds, &video, now as f32, level, flash, music);
+            if let Some((setup, held)) = &self.led.held {
+                video.main = setup.video_output.min(self.project.outputs.len().max(1) - 1);
+                held_colors = Some(leds::colors(setup, held, &video, now as f32, level, None, music));
+            }
+            colors
         };
 
         // DMX : envoi à sa cadence, rafales terminées retirées.
@@ -408,32 +448,38 @@ impl OzApp {
         if !self.led.bursts.is_empty() {
             ctx.request_repaint();
         }
-        let sending = self.led.live || flash.is_some();
-        if !sending || self.project.leds.fixtures.is_empty() {
+        let sending = (self.led.live || flash.is_some()) && !self.project.leds.fixtures.is_empty();
+        if !sending && held_colors.is_none() {
             return;
         }
         ctx.request_repaint();
-        if now - self.led.last_send < 1.0 / f64::from(self.project.leds.fps.max(1)) {
+        let fps = if sending { self.project.leds.fps } else { self.led.held.as_ref().map_or(40, |h| h.0.fps) };
+        if now - self.led.last_send < 1.0 / f64::from(fps.max(1)) {
             return;
         }
         self.led.last_send = now;
         let setup = &self.project.leds;
+        // Contrôleurs qui reçoivent la scène en cours : tous en direct ; hors direct, seulement
+        // celui de l'élément qui clignote (repérage).
+        let mut fed: Vec<String> = Vec::new();
         for (ci, c) in setup.controllers.iter().enumerate() {
-            if c.host.trim().is_empty() || !(c.enabled || flash.is_some()) {
+            if !sending || c.host.trim().is_empty() || !(setup.receives(c) || flash.is_some()) {
                 continue;
             }
-            // Repérage hors direct : seul le contrôleur de l'élément qui clignote reçoit l'image.
             if !self.led.live && flash.is_some_and(|(f, _)| setup.fixtures.get(f).is_none_or(|f| f.controller != c.id)) {
                 continue;
             }
-            let total = setup.layout(ci).total;
-            let mut rgb = vec![0u8; total * 3];
-            for (led, col) in self.led.leds.iter().zip(&self.led.colors) {
-                if led.controller == Some(ci) && led.address < total {
-                    rgb[led.address * 3..led.address * 3 + 3].copy_from_slice(col);
+            self.led.sender.send(&c.host, controller_frame(setup, ci, &self.led.leds, &self.led.colors));
+            fed.push(c.host.trim().to_owned());
+        }
+        // Les autres continuent de jouer l'ambiance maintenue.
+        if let (Some((held, leds)), Some(colors)) = (&self.led.held, &held_colors) {
+            for (ci, c) in held.controllers.iter().enumerate() {
+                if c.host.trim().is_empty() || !held.receives(c) || fed.iter().any(|h| h == c.host.trim()) {
+                    continue;
                 }
+                self.led.sender.send(&c.host, controller_frame(held, ci, leds, colors));
             }
-            self.led.sender.send(&c.host, rgb);
         }
     }
 
@@ -485,6 +531,8 @@ impl OzApp {
                 ui.separator();
                 let state = if self.led.live {
                     egui::RichText::new(with_icon(ic::WIFI_HIGH, &format!("{n} LEDs · envoi aux WLED"))).color(ACCENT)
+                } else if self.led.held.is_some() {
+                    egui::RichText::new(format!("{n} LEDs · simulation · l'installation garde son ambiance")).color(WARN)
                 } else {
                     egui::RichText::new(format!("{n} LEDs · simulation seulement")).color(TEXT_WEAK)
                 };
@@ -671,8 +719,9 @@ impl OzApp {
         // Corps des éléments LED : mât des colonnes, fil des autres.
         for (fi, f) in self.project.leds.fixtures.iter().enumerate() {
             let sel = self.led.selected == Some(fi) || f.set == set || self.led.multi.contains(&f.id);
-            let color = if sel { ACCENT.gamma_multiply(0.7) } else { Color32::from_gray(60) };
-            let width = if f.kind == FixtureKind::Column { if sel { 4.0 } else { 3.0 } } else if sel { 2.0 } else { 1.0 };
+            // Choisi : trait vert vif sur un halo, bien visible même à plusieurs.
+            let color = if sel { ACCENT } else { Color32::from_gray(60) };
+            let width = if f.kind == FixtureKind::Column { if sel { 5.0 } else { 3.0 } } else if sel { 3.0 } else { 1.0 };
             let pts: Vec<[f32; 3]> = if f.kind == FixtureKind::Column {
                 vec![f.pos, [f.pos[0], f.pos[1] + f.size[0], f.pos[2]]]
             } else {
@@ -682,6 +731,10 @@ impl OzApp {
                 if let (Some(a), Some(b)) = (view.project(w[0]), view.project(w[1])) {
                     // Un peu derrière les LEDs qu'il porte.
                     let z = (a.1 + b.1) * 0.5;
+                    if sel {
+                        let halo = Stroke::new(width + 8.0, ACCENT.gamma_multiply(0.25));
+                        items.push((z + 0.02, Item::Wire { a: a.0, b: b.0, stroke: halo, z, hidden: false }));
+                    }
                     let stroke = Stroke::new(width, color);
                     items.push((z + 0.01, Item::Wire { a: a.0, b: b.0, stroke, z, hidden: false }));
                 }
@@ -1481,7 +1534,7 @@ impl OzApp {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(with_icon(ic::LIST, "Ordre des LEDs")).strong());
-                ui.checkbox(&mut self.led.show_wiring, "Voir le câblage")
+                theme::toggle(ui, &mut self.led.show_wiring, "Voir le câblage")
                     .on_hover_text("Dans la vue 3D : début et sens de chaque bandeau, ordre sur sa sortie, fil qui relie les bandeaux");
             });
             let setup = &self.project.leds;
@@ -1526,7 +1579,7 @@ impl OzApp {
                 }
             });
             ui.label(
-                egui::RichText::new("Choisissez la sortie, puis cliquez les bandeaux dans l'ordre du fil (Échap : terminer). Dans la liste, les boutons monter, descendre et inverser font la même chose à la main.")
+                egui::RichText::new("Choisissez la sortie, puis cliquez les bandeaux dans l'ordre du fil (Échap : terminer). Dans la liste, la poignée (à glisser) et le bouton inverser font la même chose à la main.")
                     .small()
                     .color(TEXT_WEAK),
             );
@@ -2336,7 +2389,101 @@ impl OzApp {
         }
     }
 
+    /// « Intégrer un projet existant » : choix du fichier, puis fenêtre où l'on coche ce qu'on
+    /// ajoute à la scène (éléments LED, décor, DMX, lasers). Les éléments ajoutés restent choisis
+    /// ensemble, prêts à être déplacés.
+    fn import_project_ui(&mut self, ctx: &egui::Context) {
+        if std::mem::take(&mut self.led.import_req) {
+            if let Some(path) = rfd::FileDialog::new().add_filter("Projet OZ Mapping", &[crate::project::EXTENSION]).pick_file() {
+                self.led.import = Some(match crate::project::Project::load(&path) {
+                    Ok(p) => ImportDialog::new(path, p.leds),
+                    Err(e) => ImportDialog { error: Some(format!("{e:#}")), ..ImportDialog::new(path, LedSetup::default()) },
+                });
+            }
+        }
+        let Some(d) = &mut self.led.import else { return };
+        let mut answer = None;
+        egui::Modal::new(egui::Id::unique("led_import")).show(ctx, |ui| {
+            ui.set_max_width(420.0);
+            let name = d.path.file_stem().map_or(String::new(), |s| s.to_string_lossy().into_owned());
+            theme::section(ui, ic::FOLDER_OPEN, &format!("Intégrer « {name} »"));
+            if let Some(e) = &d.error {
+                ui.label(egui::RichText::new(format!("Lecture impossible : {e}")).color(theme::DANGER));
+                if ui.button("Fermer").clicked() {
+                    answer = Some(false);
+                }
+                return;
+            }
+            let s = &d.setup;
+            ui.label(egui::RichText::new("Ce qui sera ajouté à la scène actuelle (rien n'est remplacé) :").color(TEXT_WEAK));
+            let leds: usize = s.fixtures.iter().map(Fixture::led_count).sum();
+            for (on, n, text) in [
+                (&mut d.parts.fixtures, s.fixtures.len(), format!("Éléments LED : {} ({leds} LEDs)", s.fixtures.len())),
+                (&mut d.parts.decor, s.surfaces.len(), format!("Décor (écrans, volumes, objets) : {}", s.surfaces.len())),
+                (&mut d.parts.dmx, s.dmx.len(), format!("Appareils DMX : {}", s.dmx.len())),
+                (&mut d.parts.lasers, s.lasers.len(), format!("Lasers : {}", s.lasers.len())),
+            ] {
+                if n == 0 {
+                    *on = false;
+                    ui.label(egui::RichText::new(text).color(TEXT_WEAK));
+                } else {
+                    theme::toggle(ui, on, &text);
+                }
+            }
+            ui.label(
+                egui::RichText::new(
+                    "Les contrôleurs de même adresse IP et les groupes de même nom sont repris ; les autres sont ajoutés. \
+                     Les éléments ajoutés restent sélectionnés : déplacez-les ensemble s'ils chevauchent la scène.",
+                )
+                .small()
+                .color(TEXT_WEAK),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let any = d.parts.fixtures || d.parts.decor || d.parts.dmx || d.parts.lasers;
+                if ui.add_enabled(any, theme::primary_button("Intégrer")).clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Annuler").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        let Some(ok) = answer else { return };
+        let Some(d) = self.led.import.take() else { return };
+        if !ok || d.error.is_some() {
+            return;
+        }
+        let got = self.project.leds.import_from(&d.setup, d.parts);
+        if !got.fixtures.is_empty() {
+            let fixtures = &self.project.leds.fixtures;
+            self.led.selected = fixtures.iter().position(|f| f.id == got.fixtures[0]);
+            self.led.multi = got.fixtures.clone();
+            self.led.selected_surface = None;
+            self.led.sort_req |= self.project.leds.auto_sort;
+        }
+    }
+
+    /// Range les éléments LED par nom si on l'a demandé (bouton, ou renommage avec le tri auto).
+    /// Le tri change les rangs : la sélection suit les éléments par identifiant.
+    fn apply_sort_req(&mut self) {
+        if !std::mem::take(&mut self.led.sort_req) {
+            return;
+        }
+        let fixtures = &self.project.leds.fixtures;
+        let id_at = |i: Option<usize>| i.and_then(|i| fixtures.get(i)).map(|f| f.id);
+        let (sel, anchor) = (id_at(self.led.selected), id_at(self.led.anchor));
+        if self.project.leds.sort_fixtures_by_name() {
+            let fixtures = &self.project.leds.fixtures;
+            let rank = |id: Option<u32>| id.and_then(|id| fixtures.iter().position(|f| f.id == id));
+            self.led.selected = rank(sel);
+            self.led.anchor = rank(anchor);
+            self.led.flash = None;
+        }
+    }
+
     /// Branchements : chaque bandeau, son contrôleur et sa sortie (pin), modifiables d'un coup d'œil.
+    /// Même liste (et même ordre sur le fil) que l'onglet LED : poignée à glisser et tri par nom.
     fn plugs_ui(&mut self, ui: &mut egui::Ui) {
         let setup = &mut self.project.leds;
         if setup.fixtures.is_empty() {
@@ -2344,10 +2491,29 @@ impl OzApp {
         }
         theme::section(ui, ic::LIST, "Branchements");
         ui.label(egui::RichText::new("Quel contrôleur et quel pin pilotent chaque bandeau. Renvoyez la configuration au contrôleur après un changement.").small().color(TEXT_WEAK));
+        sort_bar(ui, setup, &mut self.led.sort_req);
         let ctrls: Vec<(u32, String, Vec<Option<u8>>)> = setup.controllers.iter().map(|c| (c.id, c.name.clone(), c.pins.clone())).collect();
-        egui::Grid::new("led_plugs").striped(true).num_columns(4).spacing([8.0, 4.0]).show(ui, |ui| {
-            for f in &mut setup.fixtures {
-                ui.label(elide_name(&f.name)).on_hover_text(&f.name);
+        let mut rows: Vec<Rect> = Vec::new();
+        let mut click: Option<usize> = None;
+        let n = setup.fixtures.len();
+        let led = &mut self.led;
+        led.multi.retain(|id| setup.fixtures.iter().any(|f| f.id == *id));
+        let picked: Vec<usize> = (0..n).filter(|&k| led.multi.contains(&setup.fixtures[k].id)).collect();
+        egui::Grid::new("led_plugs").striped(true).num_columns(5).spacing([8.0, 4.0]).show(ui, |ui| {
+            for (i, f) in setup.fixtures.iter_mut().enumerate() {
+                let sel = led.selected == Some(i) || led.multi.contains(&f.id);
+                let bg = ui.painter().add(egui::Shape::Noop);
+                let grip = ui
+                    .add(egui::Label::new(egui::RichText::new(ic::LIST).color(TEXT_WEAK)).sense(Sense::drag()))
+                    .on_hover_text("Glisser pour changer l'ordre sur le fil (les bandeaux choisis glissent ensemble)")
+                    .on_hover_cursor(egui::CursorIcon::Grab);
+                if grip.drag_started() {
+                    led.list_drag = Some((2, if picked.len() > 1 && picked.contains(&i) { picked.clone() } else { vec![i] }));
+                }
+                let name = egui::RichText::new(elide_name(&f.name));
+                if ui.selectable_label(sel, if sel { name.strong() } else { name }).on_hover_text(&f.name).clicked() {
+                    click = Some(i);
+                }
                 let cur = ctrls.iter().find(|c| c.0 == f.controller);
                 egui::ComboBox::from_id_salt(("plug_ctrl", f.id)).selected_text(cur.map_or("aucun".to_owned(), |c| c.1.clone())).width(100.0).show_ui(ui, |ui| {
                     for (id, name, _) in &ctrls {
@@ -2365,13 +2531,34 @@ impl OzApp {
                         ui.selectable_value(&mut f.output, o, out_name(o));
                     }
                 });
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(format!("{} LEDs", f.led_count())).small().color(TEXT_WEAK));
-                    ui.checkbox(&mut f.reverse, "").on_hover_text("Câblé à l'envers");
-                });
+                let last = ui
+                    .horizontal(|ui| {
+                        ui.label(egui::RichText::new(format!("{} LEDs", f.led_count())).small().color(TEXT_WEAK));
+                        ui.checkbox(&mut f.reverse, "").on_hover_text("Câblé à l'envers");
+                    })
+                    .response;
+                let rect = grip.rect.union(last.rect);
+                if sel {
+                    ui.painter().set(bg, selected_row_shape(rect));
+                }
+                rows.push(rect);
                 ui.end_row();
             }
         });
+        if let Some(i) = click {
+            self.led.pending_click = Some((Target::Fixture(i), false));
+            self.led.selected_surface = None;
+        }
+        let primary = self.led.selected.and_then(|s| setup.fixtures.get(s)).map(|f| f.id);
+        // Glisser-déposer : ligne d'insertion, puis déplacement au lâcher.
+        if let Some((2, items)) = self.led.list_drag.clone() {
+            if let Some(at) = drop_slot(ui, &rows, &items) {
+                leds::move_block(&mut setup.fixtures, &items, at);
+                self.led.selected = primary.and_then(|p| setup.fixtures.iter().position(|f| f.id == p));
+                self.led.list_drag = None;
+            }
+        }
+        self.apply_sort_req();
     }
 
     /// Sortie DMX (onglet Contrôleurs).
@@ -3028,8 +3215,11 @@ impl OzApp {
     /// Gros interrupteur de l'envoi en direct aux WLED.
     fn live_toggle(&mut self, ui: &mut egui::Ui) {
         let live = self.led.live;
+        let held = !live && self.led.held.is_some();
         let (text, color) = if live {
             (with_icon(ic::WIFI_HIGH, "ENVOI AUX WLED : ACTIF"), ACCENT)
+        } else if held {
+            (with_icon(ic::CUBE, "SIMULATION · l'installation garde son ambiance"), WARN)
         } else {
             (with_icon(ic::CUBE, "SIMULATION (rien n'est envoyé)"), TEXT_WEAK)
         };
@@ -3039,19 +3229,37 @@ impl OzApp {
             button = button.fill(ACCENT);
         }
         let hover = if live {
-            "Clic : couper l'envoi (les WLED reprennent leurs propres effets après quelques secondes)"
+            "Clic : passer en simulation. L'installation garde l'ambiance en cours (sans coupure) pendant que vous modifiez la scène."
+        } else if held {
+            "Clic : envoyer la scène modifiée aux contrôleurs WLED"
         } else {
             "Clic : envoyer les couleurs aux contrôleurs WLED (DDP). Testez d'abord dans le simulateur."
         };
         if ui.add(button).on_hover_text(hover).clicked() {
             self.led.live = !live;
         }
+        if held {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new("Vos modifications restent dans le simulateur ; les LEDs jouent toujours l'ambiance d'avant. Recliquez au-dessus pour envoyer la scène modifiée.")
+                        .small()
+                        .color(TEXT_WEAK),
+                );
+                if ui
+                    .small_button(with_icon(ic::STOP, "Libérer les WLED"))
+                    .on_hover_text("Arrête l'envoi : les WLED reprennent leurs propres effets après quelques secondes")
+                    .clicked()
+                {
+                    self.led.held = None;
+                }
+            });
+        }
         // État de chaque contrôleur en direct.
         if live {
             let status = self.led.sender.status.lock().unwrap().clone();
             for c in &self.project.leds.controllers {
                 let (msg, color) = match status.get(c.host.trim()) {
-                    _ if !c.enabled => ("envoi coupé".to_owned(), TEXT_WEAK),
+                    _ if !self.project.leds.receives(c) => ("éteint (OFF) : rien n'est envoyé — rallumez-le dans l'onglet Contrôleurs".to_owned(), WARN),
                     _ if c.host.trim().is_empty() => ("adresse IP à renseigner".to_owned(), WARN),
                     Some(Ok(t)) if t.elapsed().as_secs_f32() < 1.0 => ("reçoit les couleurs".to_owned(), ACCENT),
                     Some(Err(e)) => (e.clone(), theme::DANGER),
@@ -3549,17 +3757,54 @@ impl OzApp {
         self.led.selected = None;
     }
 
+    /// Onglet LEDs, sur une page fixe : la liste des éléments à gauche, les réglages de l'élément
+    /// choisi à droite (toujours en haut), puis le câblage et le tunnel. Chaque colonne défile
+    /// seule si besoin : on ne perd plus l'élément en cours en montant et descendant la page.
     fn leds_install_ui(&mut self, ui: &mut egui::Ui) {
-        if self.led.selected_set.is_some() {
-            self.set_card(ui);
-        }
-        if !self.project.leds.fixtures.is_empty() {
-            self.wiring_ui(ui);
-        }
-        self.tunnel_ui(ui);
         let mut start = false;
         let mut redraw = None;
-        self.leds_install_body(ui, &mut start, &mut redraw);
+        let size = ui.available_size();
+        let right = |this: &mut Self, ui: &mut egui::Ui, redraw: &mut Option<usize>| {
+            if this.led.selected_set.is_some() {
+                this.set_card(ui);
+            }
+            if !this.project.leds.fixtures.is_empty() {
+                this.leds_fixture_settings(ui, redraw);
+                ui.add_space(6.0);
+                this.wiring_ui(ui);
+            }
+            this.tunnel_ui(ui);
+        };
+        if size.x >= 480.0 {
+            let list_w = (size.x * 0.44).clamp(230.0, 360.0);
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(Vec2::new(list_w, size.y), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_min_size(Vec2::new(list_w, size.y));
+                    egui::ScrollArea::vertical().id_salt("led_list").auto_shrink([false, false]).show(ui, |ui| {
+                        self.leds_install_body(ui, &mut start);
+                    });
+                });
+                ui.separator();
+                let w = ui.available_width();
+                ui.allocate_ui_with_layout(Vec2::new(w, size.y), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_min_size(Vec2::new(w, size.y));
+                    egui::ScrollArea::vertical().id_salt("led_settings").auto_shrink([false, false]).show(ui, |ui| {
+                        right(self, ui, &mut redraw);
+                    });
+                });
+            });
+        } else {
+            // Panneau étroit : réglages en haut, liste dessous, chacun avec sa hauteur.
+            egui::ScrollArea::vertical().id_salt("led_settings").max_height(size.y * 0.55).auto_shrink([false, true]).show(ui, |ui| {
+                right(self, ui, &mut redraw);
+            });
+            ui.separator();
+            egui::ScrollArea::vertical().id_salt("led_list").auto_shrink([false, false]).show(ui, |ui| {
+                self.leds_install_body(ui, &mut start);
+            });
+        }
+        self.import_project_ui(ui.ctx());
+        self.apply_sort_req();
         if start {
             self.start_drawing(None);
         }
@@ -3571,18 +3816,31 @@ impl OzApp {
         }
     }
 
-    fn leds_install_body(&mut self, ui: &mut egui::Ui, start: &mut bool, redraw: &mut Option<usize>) {
+    /// Colonne de gauche : ajout d'éléments et liste des éléments LED (ordre sur le fil).
+    fn leds_install_body(&mut self, ui: &mut egui::Ui, start: &mut bool) {
         let setup = &mut self.project.leds;
-        theme::section(ui, ic::LIGHTBULB, "Éléments LED");
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(with_icon(ic::LIGHTBULB, "Éléments LED")).heading().color(TEXT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.menu_button(with_icon(ic::PLUS, "Ajouter"), |ui| {
             for kind in FixtureKind::ALL {
                 if kind == FixtureKind::Path {
+                    if ui
+                        .button(with_icon(ic::FOLDER_OPEN, "Intégrer un projet existant…"))
+                        .on_hover_text("Ajoute à cette scène les éléments LED (et, au choix, le décor, le DMX, les lasers) d'un autre projet enregistré")
+                        .clicked()
+                    {
+                        self.led.import_req = true;
+                        ui.close();
+                    }
+                    ui.separator();
                     if ui
                         .button(with_icon(ic::PENCIL_SIMPLE, "Dessiner en 2D"))
                         .on_hover_text("Dessinez la forme du bandeau à plat, en mètres, sur la planche 2D, puis ajoutez-la à la scène")
                         .clicked()
                     {
                         self.led.sketch_req = Some(None);
+                        ui.close();
                     }
                     if ui
                         .button(with_icon(ic::PENCIL_SIMPLE, "Dessiner en 3D"))
@@ -3590,11 +3848,13 @@ impl OzApp {
                         .clicked()
                     {
                         *start = true;
+                        ui.close();
                     }
                     continue;
                 }
 
                 if ui.button(with_icon(ic::PLUS, kind.name())).clicked() {
+                    ui.close();
                     let id = setup.next_fixture_id();
                     let n = setup.fixtures.iter().filter(|f| f.kind == kind).count() + 1;
                     let mut f = Fixture::new(kind, id, format!("{} {n}", kind.name()));
@@ -3614,8 +3874,12 @@ impl OzApp {
                     setup.fixtures.push(f);
                     self.led.selected = Some(setup.fixtures.len() - 1);
                     self.led.selected_surface = None;
+                    // Rangé à sa place selon son nom, comme après un renommage.
+                    self.led.sort_req |= setup.auto_sort;
                 }
             }
+                });
+            });
         });
         if setup.fixtures.is_empty() {
             ui.label(egui::RichText::new("Pour commencer vite :").small().color(TEXT_WEAK));
@@ -3630,15 +3894,18 @@ impl OzApp {
         if self.led.multi.len() > 1 {
             multi_bar(ui, setup, &mut self.led.multi);
         }
+        sort_bar(ui, setup, &mut self.led.sort_req);
         // Liste des éléments (glisser la poignée pour changer l'ordre du fil).
         let mut action: Option<(usize, u8)> = None;
         let mut rows: Vec<Rect> = Vec::new();
         let mut click: Option<(usize, Modifiers)> = None;
         for (i, f) in setup.fixtures.iter().enumerate() {
             let sel = self.led.selected == Some(i) || self.led.multi.contains(&f.id);
+            // Fond de la ligne choisie, posé sous son contenu une fois sa taille connue.
+            let bg = ui.painter().add(egui::Shape::Noop);
             let row = ui.horizontal(|ui| {
                 let grip = ui
-                    .add(egui::Label::new(egui::RichText::new(ic::LIST).color(TEXT_WEAK)).sense(Sense::drag()))
+                    .add(egui::Label::new(egui::RichText::new(ic::LIST).color(if sel { ACCENT } else { TEXT_WEAK })).sense(Sense::drag()))
                     .on_hover_text("Glisser pour changer l'ordre (les bandeaux choisis glissent ensemble)")
                     .on_hover_cursor(egui::CursorIcon::Grab);
                 if grip.drag_started() {
@@ -3656,7 +3923,7 @@ impl OzApp {
                 let several = setup.controllers.len() > 1;
                 if ui
                     .selectable_label(sel, if sel { text.strong() } else { text })
-                    .on_hover_text(format!("{plug}\nCmd+clic : ajouter à la sélection · Maj+clic : sélectionner une plage"))
+                    .on_hover_text(format!("{plug}\n{} : ajouter à la sélection · Maj+clic : sélectionner une plage", if cfg!(target_os = "macos") { "Cmd+clic" } else { "Ctrl+clic" }))
                     .clicked()
                 {
                     click = Some((i, ui.input(|i| i.modifiers)));
@@ -3687,14 +3954,11 @@ impl OzApp {
                     {
                         action = Some((i, 5));
                     }
-                    if ui.add(theme::icon_button(ic::CARET_DOWN).small().frame(false)).on_hover_text("Plus loin sur le fil").clicked() {
-                        action = Some((i, 4));
-                    }
-                    if ui.add(theme::icon_button(ic::CARET_UP).small().frame(false)).on_hover_text("Plus tôt sur le fil").clicked() {
-                        action = Some((i, 3));
-                    }
                 });
             });
+            if sel {
+                ui.painter().set(bg, selected_row_shape(row.response.rect));
+            }
             rows.push(row.response.rect);
         }
         // Clic : seul, Cmd (ajouter / retirer), Maj (plage depuis le dernier clic).
@@ -3749,19 +4013,10 @@ impl OzApp {
                 setup.fixtures.insert(i + 1, f);
                 self.led.selected = Some(i + 1);
             }
-            Some((i, 3)) if i > 0 => {
-                setup.fixtures.swap(i, i - 1);
-                self.led.selected = Some(i - 1);
-            }
-            Some((i, 4)) if i + 1 < setup.fixtures.len() => {
-                setup.fixtures.swap(i, i + 1);
-                self.led.selected = Some(i + 1);
-            }
             Some((i, 5)) => {
                 setup.fixtures[i].reverse = !setup.fixtures[i].reverse;
                 self.led.selected = Some(i);
             }
-            Some((_, 3 | 4)) => {}
             Some((i, _)) => {
                 self.led.flash = Some((i, self.start.elapsed().as_secs_f64()));
                 self.led.selected = Some(i);
@@ -3769,22 +4024,46 @@ impl OzApp {
             None => {}
         }
 
-        // Réglages de l'élément choisi.
+    }
+
+    /// Colonne de droite : réglages de l'élément choisi.
+    fn leds_fixture_settings(&mut self, ui: &mut egui::Ui, redraw: &mut Option<usize>) {
+        let setup = &mut self.project.leds;
         let Some(si) = self.led.selected.filter(|&s| s < setup.fixtures.len()) else {
-            ui.label(egui::RichText::new("Choisissez un élément (ici ou dans le simulateur) pour le régler.").small().color(TEXT_WEAK));
+            theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new("Choisissez un élément dans la liste (ou dans le simulateur) pour le régler ici.").color(TEXT_WEAK));
+            });
             return;
         };
-        ui.add_space(6.0);
         let groups: Vec<(u32, String)> = setup.groups.iter().map(|g| (g.id, g.name.clone())).collect();
         let controllers: Vec<(u32, String, usize)> =
             setup.controllers.iter().map(|c| (c.id, c.name.clone(), c.pins.len())).collect();
         let pins: HashMap<u32, Vec<Option<u8>>> = setup.controllers.iter().map(|c| (c.id, c.pins.clone())).collect();
+        let auto_sort = setup.auto_sort;
+        // Plusieurs éléments choisis : ce qu'on change ici s'applique à tous.
+        let before = setup.fixtures[si].clone();
+        let others: Vec<u32> = self.led.multi.iter().copied().filter(|&id| id != before.id).collect();
         let f = &mut setup.fixtures[si];
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
+            if !others.is_empty() {
+                ui.label(
+                    egui::RichText::new(with_icon(ic::CHECK_SQUARE, &format!("{} éléments choisis : les réglages changés ici s'appliquent à tous", others.len() + 1)))
+                        .strong()
+                        .color(ACCENT),
+                );
+            }
             ui.horizontal(|ui| {
-                ui.label("Nom");
-                ui.text_edit_singleline(&mut f.name);
+                ui.label(if others.is_empty() { "Nom" } else { "Nom (celui-ci seulement)" });
+                let name = ui.text_edit_singleline(&mut f.name);
+                if name.changed() {
+                    self.led.renamed = true;
+                }
+                // Rangé à sa place quand on quitte le champ (Entrée, Tab ou clic ailleurs).
+                if name.lost_focus() && std::mem::take(&mut self.led.renamed) && auto_sort {
+                    self.led.sort_req = true;
+                }
             });
             ui.horizontal(|ui| {
                 ui.label("Type");
@@ -3855,7 +4134,7 @@ impl OzApp {
                     ui.label("Longueur");
                     ui.add(m(&mut f.size[0], 0.05));
                 }
-                FixtureKind::Ring => {
+                FixtureKind::Ring | FixtureKind::Arch => {
                     ui.label("Rayon");
                     ui.add(m(&mut f.size[0], 0.02));
                 }
@@ -3965,11 +4244,27 @@ impl OzApp {
                         }
                     });
                 }
+                if f.kind == FixtureKind::Arch {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Face à la salle").on_hover_text("Vue de face depuis l'avant : on passe dessous en allant vers le fond").clicked() {
+                            f.rot = [0.0, 0.0, 0.0];
+                        }
+                        if ui.small_button("De profil").on_hover_text("Tournée d'un quart de tour : on passe dessous de gauche à droite").clicked() {
+                            f.rot = [90.0, 0.0, 0.0];
+                        }
+                    });
+                }
                 if matches!(f.kind, FixtureKind::Ring | FixtureKind::Matrix) && ui.small_button("À plat au sol / au plafond").clicked() {
                     f.rot = [0.0, 90.0, 0.0];
                 }
             }
         });
+        let after = setup.fixtures[si].clone();
+        if after != before && !others.is_empty() {
+            for g in setup.fixtures.iter_mut().filter(|g| others.contains(&g.id)) {
+                leds::spread_change(&before, &after, g);
+            }
+        }
     }
 
     fn leds_controllers_ui(&mut self, ui: &mut egui::Ui) {
@@ -3993,8 +4288,14 @@ impl OzApp {
             theme::card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
+                    // Un seul contrôleur : il reçoit toujours, pas d'interrupteur.
+                    if n_ctrl > 1 {
+                    theme::switch(ui, &mut c.enabled).on_hover_text(
+                        "ON : ce contrôleur reçoit les couleurs d'OZ Mapping quand l'envoi aux WLED est actif.\n\
+                         OFF : il ne reçoit rien et garde ses propres effets WLED (contrôleur absent, en test, ou laissé sur un effet fixe).",
+                    );
+                    }
                     ui.text_edit_singleline(&mut c.name);
-                    ui.checkbox(&mut c.enabled, "Direct").on_hover_text("Reçoit les couleurs quand l'envoi aux WLED est actif");
                 });
                 ui.horizontal(|ui| {
                     ui.label("Adresse");
@@ -4002,10 +4303,12 @@ impl OzApp {
                 });
                 ui.horizontal(|ui| {
                     ui.label("Modèle");
-                    egui::ComboBox::from_id_salt(("led_model", id)).selected_text("Choisir…").show_ui(ui, |ui| {
+                    let shown = c.model_name();
+                    egui::ComboBox::from_id_salt(("led_model", id)).selected_text(shown.unwrap_or("Choisir…")).show_ui(ui, |ui| {
                         for (name, pins) in leds::MODELS {
-                            if ui.selectable_label(false, name).clicked() {
+                            if ui.selectable_label(shown == Some(name), name).clicked() {
                                 c.pins = pins.to_vec();
+                                c.model = name.to_owned();
                             }
                         }
                     });
@@ -4153,6 +4456,13 @@ impl OzApp {
         let out_names: Vec<String> = self.project.outputs.iter().map(|o| o.name.clone()).collect();
         let setup = &mut self.project.leds;
         theme::section(ui, ic::PLAY, "Ce que montrent les LEDs");
+        ui.add_space(4.0);
+        theme::section(ui, ic::SPARKLE, "Effet général");
+        ui.label(
+            egui::RichText::new("Pour toutes les LEDs, sauf les groupes de bandeaux qui ont leur propre effet (plus bas). La réaction au son agit par-dessus.")
+                .small()
+                .color(TEXT_WEAK),
+        );
         // Sortie suivie (image ou couleur de la vidéo), quand il y en a plusieurs.
         if out_names.len() > 1 {
             ui.horizontal(|ui| {
@@ -4212,25 +4522,35 @@ impl OzApp {
         ui.add_space(6.0);
         ui.add_space(6.0);
         // Réaction au son : par-dessus n'importe quel effet.
-        theme::section(ui, ic::WAVES, "Réaction au son");
+        ui.horizontal(|ui| {
+            theme::section(ui, ic::WAVES, "Réaction au son");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                theme::switch(ui, &mut setup.sound.on).on_hover_text(
+                    "ON : la luminosité de toutes les LEDs réagit au son (effet général, et les groupes dont « Son » est coché).\n\
+                     OFF : le son n'agit plus ; les réglages ci-dessous sont gardés.",
+                );
+            });
+        });
         let pulse = &self.rhythm.pulse;
         let lv = if setup.sound.bass { pulse.bass } else { pulse.level }.clamp(0.0, 1.0);
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut setup.sound.bass, true, "Basses (kick)");
-            ui.selectable_value(&mut setup.sound.bass, false, "Tout le son");
-            // Niveau en direct.
-            let (r, _) = ui.allocate_exact_size(Vec2::new(90.0, 8.0), Sense::hover());
-            ui.painter().rect_filled(r, 4.0, theme::WIDGET);
-            ui.painter().rect_filled(Rect::from_min_size(r.min, Vec2::new(r.width() * lv, r.height())), 4.0, ACCENT);
+        ui.add_enabled_ui(setup.sound.on, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut setup.sound.bass, true, "Basses (kick)");
+                ui.selectable_value(&mut setup.sound.bass, false, "Tout le son");
+                // Niveau en direct.
+                let (r, _) = ui.allocate_exact_size(Vec2::new(90.0, 8.0), Sense::hover());
+                ui.painter().rect_filled(r, 4.0, theme::WIDGET);
+                ui.painter().rect_filled(Rect::from_min_size(r.min, Vec2::new(r.width() * lv, r.height())), 4.0, ACCENT);
+            });
+            percent_slider(ui, &mut setup.sound.follow, "Suit le volume");
+            percent_slider(ui, &mut setup.sound.flash, "Flash sur les temps");
         });
-        percent_slider(ui, &mut setup.sound.follow, "Suit le volume");
-        percent_slider(ui, &mut setup.sound.flash, "Flash sur les temps");
         ui.label(
-            egui::RichText::new("Le son vient de l'onglet Rythme (micro, carte son ; ou le tempo tapé avec T). Marche avec tous les effets, image de la vidéo comprise.")
+            egui::RichText::new("Agit par-dessus l'effet général et les effets de groupe (la luminosité suit le son). Le son vient de l'onglet Rythme (micro, carte son ; ou le tempo tapé avec T).")
                 .small()
                 .color(TEXT_WEAK),
         );
-        if setup.sound.follow > 0.0 || setup.sound.flash > 0.0 {
+        if setup.sound.on && (setup.sound.follow > 0.0 || setup.sound.flash > 0.0) {
             ui.ctx().request_repaint();
         }
         ui.add_space(6.0);
@@ -4245,6 +4565,34 @@ impl OzApp {
                 .color(TEXT_WEAK),
         );
     }
+}
+
+/// Aperçu d'une palette : son dégradé dans un petit rectangle.
+fn palette_swatch(ui: &mut egui::Ui, p: leds::Palette, size: Vec2) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    let steps = 24;
+    let w = rect.width() / steps as f32;
+    for k in 0..steps {
+        let x = (k as f32 + 0.5) / steps as f32;
+        let c = if p == leds::Palette::Auto { leds::hue(x * 0.85) } else { p.at(x) };
+        let r = Rect::from_min_size(rect.min + Vec2::new(w * k as f32, 0.0), Vec2::new(w + 0.5, rect.height()));
+        ui.painter().rect_filled(r, 0.0, Color32::from_rgb(c[0] as u8, c[1] as u8, c[2] as u8));
+    }
+    ui.painter().rect_stroke(rect, 2.0, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
+    resp
+}
+
+/// Choix d'une palette, avec l'aperçu de chaque dégradé.
+fn palette_combo(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, p: &mut leds::Palette, auto_hint: &str) {
+    palette_swatch(ui, *p, Vec2::new(46.0, 14.0)).on_hover_text(if *p == leds::Palette::Auto { auto_hint } else { p.name() });
+    egui::ComboBox::from_id_salt(id).selected_text(p.name()).width(170.0).show_ui(ui, |ui| {
+        for q in leds::Palette::ALL {
+            ui.horizontal(|ui| {
+                palette_swatch(ui, q, Vec2::new(60.0, 12.0));
+                ui.selectable_value(p, q, q.name());
+            });
+        }
+    });
 }
 
 /// Nom court d'un effet, pour les listes de groupes.
@@ -4280,6 +4628,64 @@ fn drop_slot(ui: &mut egui::Ui, rows: &[Rect], items: &[usize]) -> Option<usize>
     ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     ui.ctx().request_repaint();
     (!ui.input(|i| i.pointer.primary_down())).then_some(at)
+}
+
+/// Fenêtre « Intégrer un projet existant » : projet lu et parties cochées.
+pub(super) struct ImportDialog {
+    path: std::path::PathBuf,
+    setup: LedSetup,
+    parts: leds::ImportParts,
+    error: Option<String>,
+}
+
+impl ImportDialog {
+    fn new(path: std::path::PathBuf, setup: LedSetup) -> Self {
+        // Par défaut : les éléments LED seulement (le décor est souvent déjà dans le projet global).
+        Self { path, setup, parts: leds::ImportParts { fixtures: true, decor: false, dmx: false, lasers: false }, error: None }
+    }
+}
+
+/// Fond d'une ligne choisie dans une liste : teinte verte et barre d'accent à gauche, bien
+/// visibles même quand plusieurs lignes sont choisies.
+fn selected_row_shape(r: Rect) -> egui::Shape {
+    let r = r.expand2(Vec2::new(3.0, 2.0));
+    let bar = Rect::from_min_size(r.min, Vec2::new(3.0, r.height()));
+    egui::Shape::Vec(vec![
+        egui::Shape::rect_filled(r, 4.0, ACCENT.gamma_multiply(0.16)),
+        egui::Shape::rect_stroke(r, 4.0, Stroke::new(1.0, ACCENT.gamma_multiply(0.55)), egui::StrokeKind::Inside),
+        egui::Shape::rect_filled(bar, 2.0, ACCENT),
+    ])
+}
+
+/// Image d'un contrôleur (index `ci` de `setup`) : la couleur de chacune de ses LEDs, à son adresse.
+fn controller_frame(setup: &LedSetup, ci: usize, leds: &[Led], colors: &[[u8; 3]]) -> Vec<u8> {
+    let total = setup.layout(ci).total;
+    let mut rgb = vec![0u8; total * 3];
+    for (led, col) in leds.iter().zip(colors) {
+        if led.controller == Some(ci) && led.address < total {
+            rgb[led.address * 3..led.address * 3 + 3].copy_from_slice(col);
+        }
+    }
+    rgb
+}
+
+/// Rangement de la liste des éléments LED : bouton « Ranger par nom » et tri automatique au renommage.
+fn sort_bar(ui: &mut egui::Ui, setup: &mut LedSetup, sort_req: &mut bool) {
+    if setup.fixtures.len() < 2 {
+        return;
+    }
+    ui.horizontal(|ui| {
+        if ui
+            .button(with_icon(ic::SORT_ASCENDING, "Ranger par nom"))
+            .on_hover_text("Remet les éléments dans l'ordre de leurs noms (« Colonne 2 » avant « Colonne 10 »). L'ordre de la liste est l'ordre sur le fil.")
+            .clicked()
+        {
+            *sort_req = true;
+        }
+        theme::toggle(ui, &mut setup.auto_sort, "Ranger en renommant").on_hover_text(
+            "Un élément renommé va tout seul à sa place selon son nom. Décochez pour ranger à la main en glissant la poignée au début de chaque ligne.",
+        );
+    });
 }
 
 /// Barre d'actions sur plusieurs bandeaux choisis ensemble.
@@ -4364,6 +4770,17 @@ fn scenario_ui(ui: &mut egui::Ui, setup: &mut LedSetup) {
             });
         });
     });
+    if sc.kind.harsh() && !sc.chain {
+        ui.label(
+            egui::RichText::new(with_icon(ic::WARNING, "Clignote fort : attention aux personnes sensibles à la lumière. Jamais tiré au hasard par l'enchaînement."))
+                .small()
+                .color(WARN),
+        );
+    }
+    ui.horizontal(|ui| {
+        ui.label("Palette");
+        palette_combo(ui, "led_scenario_palette", &mut sc.palette, "Automatique : les couleurs propres à chaque scénario");
+    });
     fit_slider(ui, "Vitesse", egui::Slider::new(&mut sc.speed, 0.1..=4.0).logarithmic(true).suffix("×"));
     ui.checkbox(&mut sc.sync, "Sur le tempo (onglet Rythme)")
         .on_hover_text("Les battements, vagues et allumages suivent le tempo tapé ou détecté. Sinon : 120 BPM.");
@@ -4386,7 +4803,8 @@ fn groups_ui(ui: &mut egui::Ui, setup: &mut LedSetup, drag: &mut Option<(u8, Vec
     ui.label(
         egui::RichText::new(
             "Les bandeaux d'un groupe s'allument ensemble ; les scénarios passent d'un groupe au suivant dans cet ordre. \
-             Chaque groupe peut avoir son propre effet. Sans groupe, chaque bandeau est son propre groupe.",
+             Chaque groupe peut avoir son propre effet, qui remplace l'effet général pour ses bandeaux ; sans effet propre, il suit l'effet général. \
+             Sans groupe, chaque bandeau est son propre groupe.",
         )
         .small()
         .color(TEXT_WEAK),
@@ -4475,6 +4893,7 @@ fn groups_ui(ui: &mut egui::Ui, setup: &mut LedSetup, drag: &mut Option<(u8, Vec
                                 ui.selectable_value(&mut e.scenario, k, k.name());
                             }
                         });
+                        palette_combo(ui, ("group_pal", g.id), &mut e.palette, "Automatique : la palette de l'effet général");
                     }
                     Source::Solid => {
                         ui.color_edit_button_srgb(&mut e.color);

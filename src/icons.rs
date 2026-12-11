@@ -25,6 +25,7 @@ pub const CUBE: &str = "\u{E1DA}";
 pub const EYE: &str = "\u{E220}";
 pub const EYE_SLASH: &str = "\u{E224}";
 pub const WARNING: &str = "\u{E4E0}";
+pub const SORT_ASCENDING: &str = "\u{E444}";
 pub const CARET_UP: &str = "\u{E13C}";
 pub const CARET_DOWN: &str = "\u{E136}";
 pub const CARET_RIGHT: &str = "\u{E13A}";
