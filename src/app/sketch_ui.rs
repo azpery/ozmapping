@@ -192,7 +192,7 @@ impl OzApp {
             self.reveal(i);
             return Some(i);
         }
-        let Some(i) = self.free_layer() else {
+        let Some(i) = self.ipad_layer(false) else {
             self.ipad_notice("Rien n'affiche le dessin : posez « Dessin (iPad) » sur une case du tableau (liste des visuels).");
             return None;
         };
@@ -202,16 +202,16 @@ impl OzApp {
         cfg.generator.pattern = Pattern::Off;
         cfg.sketch = true;
         self.reveal(i);
-        self.status = Some(format!("Dessin de l'iPad sur le calque « {} » (il était vide)", self.project.layers[i].name));
+        self.status = Some(format!("Dessin de l'iPad sur le calque « {} »", self.project.layers[i].name));
         Some(i)
     }
 
     /// Calque libre pour un contenu de l'iPad : le calque choisi s'il ne montre rien, sinon le
-    /// premier calque vide (de la sortie de l'iPad d'abord).
-    fn free_layer(&self) -> Option<usize> {
+    /// premier calque vide (de la sortie de l'iPad d'abord). `ok` : rangs acceptés.
+    fn free_layer(&self, ok: impl Fn(usize) -> bool) -> Option<usize> {
         let empty = |i: usize| {
             let l = &self.project.layers[i];
-            !l.sketch && l.generator.pattern == Pattern::Off && self.layers[i].active().is_none()
+            ok(i) && !l.sketch && l.generator.pattern == Pattern::Off && self.layers[i].active().is_none()
         };
         let n = self.project.layers.len();
         let sel = self.sel();
@@ -220,6 +220,36 @@ impl OzApp {
         }
         let out = self.sketch_output();
         (0..n).find(|&i| empty(i) && self.project.layers[i].output == out).or_else(|| (0..n).find(|&i| empty(i)))
+    }
+
+    /// Calque où poser le dessin (ou la chimie, `chem`) de l'iPad. Dessin et chimie vont
+    /// ensemble : le dessin doit rester au-dessus du bassin, qui est opaque. On prend donc un
+    /// calque vide du bon côté de l'autre ; s'il n'y en a pas, un calque est ajouté juste
+    /// au-dessus du bassin (dessin) ou juste en dessous du dessin (chimie). Sans l'autre, aucun
+    /// calque n'est ajouté : le contenu se pose dans une case.
+    fn ipad_layer(&mut self, chem: bool) -> Option<usize> {
+        let other = self.project.layers.iter().position(|l| if chem { l.sketch } else { l.generator.pattern == Pattern::Chemistry });
+        let Some(o) = other else { return self.free_layer(|_| true) };
+        if let Some(i) = self.free_layer(|i| if chem { i < o } else { i > o }) {
+            return Some(i);
+        }
+        if self.project.layers.len() >= MAX_LAYERS {
+            return None;
+        }
+        let at = if chem { o } else { o + 1 };
+        let cfg = LayerConfig {
+            name: if chem { "Chimie" } else { "Dessin" }.into(),
+            output: self.project.layers[o].output,
+            group: self.project.layers[o].group,
+            ..LayerConfig::default()
+        };
+        self.project.layers.insert(at, cfg);
+        self.layers.insert(at, LayerRuntime::default());
+        if self.selected >= at {
+            self.selected += 1;
+        }
+        self.group_pick.clear();
+        Some(at)
     }
 
     /// Calque rendu visible (on agit dessus depuis l'iPad, on veut le voir).
@@ -375,7 +405,7 @@ impl OzApp {
             self.reveal(i);
             return Some(i);
         }
-        let Some(i) = self.free_layer() else {
+        let Some(i) = self.ipad_layer(true) else {
             self.ipad_notice("Rien n'affiche la chimie : posez « Chimie (iPad) » sur une case du tableau (liste des visuels).");
             return None;
         };
@@ -387,7 +417,7 @@ impl OzApp {
         cfg.generator.mix = 1.0;
         cfg.generator.auto = false;
         self.reveal(i);
-        self.status = Some(format!("Chimie de l'iPad sur le calque « {} » (il était vide)", self.project.layers[i].name));
+        self.status = Some(format!("Chimie de l'iPad sur le calque « {} »", self.project.layers[i].name));
         Some(i)
     }
 

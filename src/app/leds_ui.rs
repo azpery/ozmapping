@@ -424,7 +424,7 @@ impl OzApp {
                 beat: self.rhythm.tempo.beat_at(now) as f32,
                 level: self.rhythm.pulse.level,
                 env: self.rhythm.pulse.env,
-                bass: self.rhythm.pulse.bass,
+                kick: self.rhythm.pulse.bands[0].env,
             };
             let colors = leds::colors(&self.project.leds, &self.led.leds, &video, now as f32, level, flash, music);
             if let Some((setup, held)) = &self.led.held {
@@ -469,7 +469,7 @@ impl OzApp {
             if !self.led.live && flash.is_some_and(|(f, _)| setup.fixtures.get(f).is_none_or(|f| f.controller != c.id)) {
                 continue;
             }
-            self.led.sender.send(&c.host, controller_frame(setup, ci, &self.led.leds, &self.led.colors));
+            self.led.sender.send(c, controller_frame(setup, ci, &self.led.leds, &self.led.colors));
             fed.push(c.host.trim().to_owned());
         }
         // Les autres continuent de jouer l'ambiance maintenue.
@@ -478,7 +478,7 @@ impl OzApp {
                 if c.host.trim().is_empty() || !held.receives(c) || fed.iter().any(|h| h == c.host.trim()) {
                     continue;
                 }
-                self.led.sender.send(&c.host, controller_frame(held, ci, leds, colors));
+                self.led.sender.send(c, controller_frame(held, ci, leds, colors));
             }
         }
     }
@@ -530,7 +530,7 @@ impl OzApp {
                 }
                 ui.separator();
                 let state = if self.led.live {
-                    egui::RichText::new(with_icon(ic::WIFI_HIGH, &format!("{n} LEDs · envoi aux WLED"))).color(ACCENT)
+                    egui::RichText::new(with_icon(ic::WIFI_HIGH, &format!("{n} LEDs · envoi aux contrôleurs"))).color(ACCENT)
                 } else if self.led.held.is_some() {
                     egui::RichText::new(format!("{n} LEDs · simulation · l'installation garde son ambiance")).color(WARN)
                 } else {
@@ -3217,7 +3217,7 @@ impl OzApp {
         let live = self.led.live;
         let held = !live && self.led.held.is_some();
         let (text, color) = if live {
-            (with_icon(ic::WIFI_HIGH, "ENVOI AUX WLED : ACTIF"), ACCENT)
+            (with_icon(ic::WIFI_HIGH, "ENVOI AUX LEDS : ACTIF"), ACCENT)
         } else if held {
             (with_icon(ic::CUBE, "SIMULATION · l'installation garde son ambiance"), WARN)
         } else {
@@ -3231,9 +3231,9 @@ impl OzApp {
         let hover = if live {
             "Clic : passer en simulation. L'installation garde l'ambiance en cours (sans coupure) pendant que vous modifiez la scène."
         } else if held {
-            "Clic : envoyer la scène modifiée aux contrôleurs WLED"
+            "Clic : envoyer la scène modifiée aux contrôleurs"
         } else {
-            "Clic : envoyer les couleurs aux contrôleurs WLED (DDP). Testez d'abord dans le simulateur."
+            "Clic : envoyer les couleurs aux contrôleurs (WLED en DDP, PixLite en Art-Net ou sACN). Testez d'abord dans le simulateur."
         };
         if ui.add(button).on_hover_text(hover).clicked() {
             self.led.live = !live;
@@ -3246,8 +3246,8 @@ impl OzApp {
                         .color(TEXT_WEAK),
                 );
                 if ui
-                    .small_button(with_icon(ic::STOP, "Libérer les WLED"))
-                    .on_hover_text("Arrête l'envoi : les WLED reprennent leurs propres effets après quelques secondes")
+                    .small_button(with_icon(ic::STOP, "Libérer les contrôleurs"))
+                    .on_hover_text("Arrête l'envoi : les WLED reprennent leurs propres effets après quelques secondes ; un PixLite fait ce que prévoit son réglage de perte de signal")
                     .clicked()
                 {
                     self.led.held = None;
@@ -4268,11 +4268,11 @@ impl OzApp {
     }
 
     fn leds_controllers_ui(&mut self, ui: &mut egui::Ui) {
-        theme::section(ui, ic::WIFI_HIGH, "Contrôleurs WLED");
+        theme::section(ui, ic::WIFI_HIGH, "Contrôleurs WLED et PixLite");
         ui.label(
             egui::RichText::new(
-                "Un ESP32 avec WLED par contrôleur. Adresse IP : visible dans l'appli WLED ou sur la box. \
-                 Les couleurs partent en DDP (port 4048) ; WLED doit être sur le même réseau.",
+                "Un ESP32 avec WLED par contrôleur : adresse IP visible dans l'appli WLED ou sur la box, couleurs en DDP (port 4048). \
+                 Un PixLite (Advatek) reçoit les couleurs en Art-Net ou en sACN. Tous doivent être sur le même réseau.",
             )
             .small()
             .color(TEXT_WEAK),
@@ -4291,8 +4291,8 @@ impl OzApp {
                     // Un seul contrôleur : il reçoit toujours, pas d'interrupteur.
                     if n_ctrl > 1 {
                     theme::switch(ui, &mut c.enabled).on_hover_text(
-                        "ON : ce contrôleur reçoit les couleurs d'OZ Mapping quand l'envoi aux WLED est actif.\n\
-                         OFF : il ne reçoit rien et garde ses propres effets WLED (contrôleur absent, en test, ou laissé sur un effet fixe).",
+                        "ON : ce contrôleur reçoit les couleurs d'OZ Mapping quand l'envoi aux LEDs est actif.\n\
+                         OFF : il ne reçoit rien et garde ses propres effets (contrôleur absent, en test, ou laissé sur un effet fixe).",
                     );
                     }
                     ui.text_edit_singleline(&mut c.name);
@@ -4305,21 +4305,45 @@ impl OzApp {
                     ui.label("Modèle");
                     let shown = c.model_name();
                     egui::ComboBox::from_id_salt(("led_model", id)).selected_text(shown.unwrap_or("Choisir…")).show_ui(ui, |ui| {
-                        for (name, pins) in leds::MODELS {
-                            if ui.selectable_label(shown == Some(name), name).clicked() {
-                                c.pins = pins.to_vec();
-                                c.model = name.to_owned();
+                        for (k, (name, _)) in leds::MODELS.iter().enumerate() {
+                            if ui.selectable_label(shown == Some(*name), *name).clicked() {
+                                c.set_wled(k);
+                            }
+                        }
+                        ui.separator();
+                        for (k, (name, _)) in leds::PIXLITE_MODELS.iter().enumerate() {
+                            if ui.selectable_label(shown == Some(*name), *name).clicked() {
+                                c.set_pixlite(k);
                             }
                         }
                     });
-                    ui.label("Couleurs");
-                    egui::ComboBox::from_id_salt(("led_order", id)).width(60.0).selected_text(leds::ORDERS[c.order]).show_ui(ui, |ui| {
-                        for (k, o) in leds::ORDERS.iter().enumerate() {
-                            ui.selectable_value(&mut c.order, k, *o);
-                        }
-                    });
+                    if !c.is_pixlite() {
+                        ui.label("Couleurs");
+                        egui::ComboBox::from_id_salt(("led_order", id)).width(60.0).selected_text(leds::ORDERS[c.order]).show_ui(ui, |ui| {
+                            for (k, o) in leds::ORDERS.iter().enumerate() {
+                                ui.selectable_value(&mut c.order, k, *o);
+                            }
+                        });
+                    }
                 });
+                // PixLite : protocole et premier univers.
+                if c.is_pixlite() {
+                    ui.horizontal(|ui| {
+                        ui.label("Protocole");
+                        egui::ComboBox::from_id_salt(("led_proto", id)).width(110.0).selected_text(c.protocol.label()).show_ui(ui, |ui| {
+                            for proto in leds::Protocol::PIXLITE {
+                                ui.selectable_value(&mut c.protocol, proto, proto.label());
+                            }
+                        });
+                        ui.label("Premier univers");
+                        let max = if c.protocol == leds::Protocol::Sacn { 63_999 } else { 32_767 };
+                        c.universe = c.universe.clamp(c.protocol.first_universe(), max);
+                        ui.add(egui::DragValue::new(&mut c.universe).range(c.protocol.first_universe()..=max))
+                            .on_hover_text("Univers de la première LED. Les LEDs se suivent ensuite, 170 par univers.");
+                    });
+                }
                 // Pins des sorties (-1 : inconnue).
+                if !c.is_pixlite() {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Pins");
                     for (o, pin) in c.pins.iter_mut().enumerate() {
@@ -4339,9 +4363,30 @@ impl OzApp {
                         c.pins.pop();
                     }
                 });
+                }
                 // Répartition des LEDs.
                 if layout.outputs.is_empty() {
                     ui.label(egui::RichText::new("Aucun élément branché").small().color(TEXT_WEAK));
+                } else if c.is_pixlite() {
+                    // À reporter dans le PixLite : départ et longueur de chaque sortie.
+                    let last = c.dmx_address(layout.total - 1).0;
+                    ui.label(
+                        egui::RichText::new(format!("{} LEDs  ·  univers {} à {}", layout.total, c.universe, last)).small().color(TEXT_WEAK),
+                    );
+                    for (o, s, n) in &layout.outputs {
+                        let (u, ch) = c.dmx_address(*s);
+                        ui.label(
+                            egui::RichText::new(format!("S{} : univers {u}, canal {ch}  ·  {n} LEDs", o + 1)).small().color(TEXT_WEAK),
+                        );
+                    }
+                    ui.label(
+                        egui::RichText::new(
+                            "À saisir dans l'interface du PixLite (univers et canal de départ, nombre de pixels de chaque sortie), \
+                             avec l'ordre des couleurs de vos bandeaux. OZ Mapping ne configure pas le PixLite.",
+                        )
+                        .small()
+                        .color(WARN),
+                    );
                 } else {
                     let outs: Vec<String> =
                         layout.outputs.iter().map(|(o, s, n)| format!("S{} : {}–{}", o + 1, s, s + n - 1)).collect();
@@ -4356,7 +4401,9 @@ impl OzApp {
                 }
                 ui.horizontal(|ui| {
                     let has_host = !c.host.trim().is_empty();
-                    if ui
+                    let wled = !c.is_pixlite();
+                    if wled
+                        && ui
                         .add_enabled(has_host, egui::Button::new(with_icon(ic::DOWNLOAD_SIMPLE, "Lire")))
                         .on_hover_text("Lit le nom, la version, les sorties et les pins du contrôleur")
                         .clicked()
@@ -4374,7 +4421,8 @@ impl OzApp {
                             }
                         });
                     }
-                    if ui
+                    if wled
+                        && ui
                         .add_enabled(has_host && !layout.outputs.is_empty(), egui::Button::new(with_icon(ic::UPLOAD_SIMPLE, "Envoyer la configuration…")))
                         .on_hover_text("Écrit dans WLED les sorties (pins, nombre de LEDs, ordre des couleurs), redémarre le contrôleur et crée un segment par élément")
                         .clicked()
@@ -4394,10 +4442,20 @@ impl OzApp {
         if let Some(ci) = remove {
             self.project.leds.controllers.remove(ci);
         }
-        if ui.button(with_icon(ic::PLUS, "Ajouter un contrôleur")).clicked() {
-            let id = self.project.leds.next_controller_id();
-            self.project.leds.controllers.push(leds::Controller::new(id, &format!("ESP32 {id}"), 0));
-        }
+        ui.horizontal(|ui| {
+            if ui.button(with_icon(ic::PLUS, "Ajouter un WLED")).clicked() {
+                let id = self.project.leds.next_controller_id();
+                self.project.leds.controllers.push(leds::Controller::new(id, &format!("ESP32 {id}"), 0));
+            }
+            if ui
+                .button(with_icon(ic::PLUS, "Ajouter un PixLite"))
+                .on_hover_text("Contrôleur Advatek PixLite, piloté en Art-Net ou en sACN")
+                .clicked()
+            {
+                let id = self.project.leds.next_controller_id();
+                self.project.leds.controllers.push(leds::Controller::pixlite(id, &format!("PixLite {id}"), 2));
+            }
+        });
         ui.add_space(8.0);
         self.plugs_ui(ui);
     }
@@ -4532,11 +4590,15 @@ impl OzApp {
             });
         });
         let pulse = &self.rhythm.pulse;
-        let lv = if setup.sound.bass { pulse.bass } else { pulse.level }.clamp(0.0, 1.0);
+        let lv = if setup.sound.bass { pulse.bands[0].env } else { pulse.level }.clamp(0.0, 1.0);
         ui.add_enabled_ui(setup.sound.on, |ui| {
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut setup.sound.bass, true, "Basses (kick)");
-                ui.selectable_value(&mut setup.sound.bass, false, "Tout le son");
+                ui.selectable_value(&mut setup.sound.bass, true, "Kick seul").on_hover_text(
+                    "Les LEDs ne réagissent qu'aux coups de grosse caisse détectés (onglet Rythme) : \
+                     la ligne de basse, les voix et la caisse claire ne font rien.",
+                );
+                ui.selectable_value(&mut setup.sound.bass, false, "Tout le son")
+                    .on_hover_text("La luminosité suit le volume du son, et les flashs tombent sur les temps de l'onglet Rythme.");
                 // Niveau en direct.
                 let (r, _) = ui.allocate_exact_size(Vec2::new(90.0, 8.0), Sense::hover());
                 ui.painter().rect_filled(r, 4.0, theme::WIDGET);

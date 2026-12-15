@@ -111,7 +111,7 @@ Onglet Effets ; ils s'appliquent au calque sélectionné.
 
 ## Visuels générés
 
-Onglet Visuels. 34 visuels calculés en direct, sans vidéo, avec 8 palettes, vitesse, taille, détail et rotation des couleurs. Ils remplacent la vidéo du calque ou s'y mélangent, et passent par les effets, le masque et la déformation. Un enchaînement automatique change de motif et de palette au hasard.
+Onglet Visuels. 34 visuels calculés en direct, sans vidéo, avec 8 palettes, vitesse, taille, détail et rotation des couleurs. Ils remplacent la vidéo du calque ou s'y mélangent, et passent par les effets, le masque et la déformation. Un enchaînement automatique change de motif et de palette au hasard, en piochant aussi dans les shaders installés (sauf filtres et transitions ; « Chimie » et « Route cartoon » ne sont jamais tirés). « Paramètres au hasard » garde le visuel mais tire ses réglages : ceux du shader, ou la vitesse, la taille, le détail et les couleurs d'un motif.
 
 - **Motifs** : plasma, spirale hypnotique, tunnel infini, fractale, mandala, moiré, lampe à lave, nuages, cristaux, op art, hyperespace, soleil rayonnant, ruche, caustiques, aurore boréale, quasicristal, galaxie, labyrinthe, grille rétro, flammes, électricité, gouttes.
 - **8 visuels 3D** par lancer de rayons : Mandelbulb, éponge de Menger, kaléidoscope 3D, anneaux 3D, cubes infinis, gyroïde, sphères infinies, colonnes torsadées.
@@ -208,7 +208,7 @@ La salle (largeur, profondeur) et son décor, posés en 3D un peu comme dans Ske
 
 ## LEDs WLED
 
-Onglet LEDs : bandeaux LED branchés sur des ESP32 avec [WLED](https://kno.wled.ge). Rien n'est envoyé tant que le gros bouton « Simulation » n'est pas passé sur **Envoi aux WLED** : on teste d'abord dans la scène 3D. Les couleurs partent en DDP (UDP, port 4048) ; quand l'envoi est coupé, WLED reprend ses propres effets au bout de quelques secondes.
+Onglet LEDs : bandeaux LED branchés sur des ESP32 avec [WLED](https://kno.wled.ge). Rien n'est envoyé tant que le gros bouton « Simulation » n'est pas passé sur **Envoi aux LEDs** : on teste d'abord dans la scène 3D. Les couleurs partent en DDP (UDP, port 4048) ; quand l'envoi est coupé, WLED reprend ses propres effets au bout de quelques secondes.
 
 **Poser les LEDs** (LEDs › LEDs)
 - Colonnes, bandes, anneaux, matrices (zigzag ou non), spirales ; « Exemple : 8 colonnes » pose deux rangées de colonnes. Pour chaque élément : nombre de LEDs, dimensions, position, rotation, sens du câblage.
@@ -219,6 +219,7 @@ Onglet LEDs : bandeaux LED branchés sur des ESP32 avec [WLED](https://kno.wled.
 
 **Contrôleurs et câblage** (LEDs › Contrôleurs)
 - Autant de WLED que nécessaire : adresse IP, modèle (ESP32 8 sorties, Gledopto…), pins des sorties, ordre des couleurs. Un contrôleur éteint ou lent ne retarde pas les autres.
+- **PixLite** (Advatek, 4, 8, 16 ou 32 sorties) : « Ajouter un PixLite », ou le choisir comme modèle. Les couleurs partent en Art-Net (port 6454) ou en sACN / E1.31 (port 5568), vers l'adresse IP du PixLite, à partir du premier univers choisi, 170 LEDs par univers. OZ Mapping ne configure pas le PixLite : l'onglet affiche l'univers et le canal de départ de chaque sortie, à reporter dans son interface avec le nombre de pixels et l'ordre des couleurs.
 - **Branchements** : un tableau de tous les bandeaux avec leur contrôleur, leur sortie (pin), leur nombre de LEDs et leur sens, modifiables sur place. Les LEDs se suivent sortie par sortie, comme dans WLED.
 - « Lire » récupère la configuration du contrôleur ; « Envoyer la configuration… » écrit les sorties dans WLED, le redémarre et crée un segment par élément (après confirmation).
 - **Ordre des LEDs** : « Voir le câblage » montre dans la vue 3D le début et le sens de chaque bandeau, son rang et sa première adresse (« S1·2  #30 »), et en pointillés le fil d'un bandeau au suivant. « Câbler à la souris » : on clique les bandeaux dans l'ordre du fil, près du bout où arrive le signal. Dans la liste, on glisse un bandeau par sa poignée ; Cmd+clic (Ctrl+clic sous Windows) et Maj+clic en choisissent plusieurs, qui glissent ensemble et reçoivent d'un coup un sens, une sortie, un groupe ou une suppression.
@@ -228,7 +229,7 @@ Onglet LEDs : bandeaux LED branchés sur des ESP32 avec [WLED](https://kno.wled.
 - **Couleur de la vidéo** : tout le bandeau prend la couleur dominante de la vidéo, lissée (éclairage d'ambiance).
 - **Scénarios** : les bandeaux jouent ensemble, groupe après groupe, comme dans [organic_tears_drops](https://github.com/azpery/organic_tears_drops) : allumage l'un après l'autre, battement de cœur, vague, vague de couleurs, arc-en-ciel, comètes qui serpentent de bandeau en bandeau, étincelles, vumètre. Calés sur le tempo, vitesse réglable, enchaînement au hasard avec fondu.
 - **Groupes de bandeaux** : ils fixent l'ordre des scénarios (automatique : du centre vers les bords, de gauche à droite, de l'avant vers le fond ; ou glisser-déposer). Chaque groupe peut avoir **son propre effet** (image d'une sortie, couleur de la vidéo, scénario, couleur unie, arc-en-ciel, éteint) et sa luminosité.
-- **Réaction au son** : « Suit le volume » et « Flash sur les temps », sur les basses ou tout le son, par-dessus n'importe quel effet (un groupe qui a son effet peut ne pas y réagir).
+- **Réaction au son** : « Suit le volume » et « Flash sur les temps », sur le kick seul (les coups de grosse caisse détectés, pas la ligne de basse) ou sur tout le son, par-dessus n'importe quel effet (un groupe qui a son effet peut ne pas y réagir).
 - **Mires de test** : couleur unie, arc-en-ciel, chenillard (vérifie le sens), balayages gauche-droite, bas-haut, avant-fond (vérifient les positions), identification (chaque élément d'une couleur, sa première LED en blanc).
 - Luminosité et images/s réglables ; le blackout éteint aussi les LEDs.
 

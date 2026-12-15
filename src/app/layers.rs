@@ -294,6 +294,21 @@ impl OzApp {
                 .on_hover_text("Joue les colonnes remplies l'une après l'autre, en boucle");
             ui.add(egui::DragValue::new(&mut chain.secs).range(0.5..=600.0).speed(0.1).suffix(" s"))
                 .on_hover_text("Durée de chaque colonne");
+            // Toujours visible : le « + » au bout des colonnes demande de faire défiler le tableau.
+            let columns = self.project.columns;
+            if ui
+                .add_enabled(columns < project::MAX_COLUMNS, egui::Button::new(with_icon(ic::PLUS, &format!("Colonne ({columns})"))))
+                .on_hover_text(format!(
+                    "Ajoute une colonne au tableau ({} au plus). Les colonnes défilent : Maj + molette, ou glisser à deux doigts.",
+                    project::MAX_COLUMNS
+                ))
+                .on_disabled_hover_text(format!("Le tableau a déjà {} colonnes, le maximum", project::MAX_COLUMNS))
+                .clicked()
+            {
+                self.project.columns += 1;
+                // Défile jusqu'à la nouvelle colonne.
+                self.grid_offset = 1.0e6;
+            }
         });
 
         let n = self.project.layers.len();
@@ -668,7 +683,10 @@ impl OzApp {
                 self.layers[i].cell_pos.remove(&k);
             }
             Some(CellAction::Column(k)) => self.play_column(&ctx, k),
-            Some(CellAction::AddColumn) => self.project.columns += 1,
+            Some(CellAction::AddColumn) => {
+                self.project.columns += 1;
+                self.grid_offset = 1.0e6;
+            }
             Some(CellAction::Drop(i, k, media)) => self.drop_media_in_cell(&ctx, i, k, media),
             Some(CellAction::Launch(i, media)) => {
                 self.selected = i;

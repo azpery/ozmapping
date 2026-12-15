@@ -46,6 +46,7 @@ impl OzApp {
         let has_video = self.layers[sel].active().is_some();
         let timer = self.layers[sel].gen_timer;
         let mut next = false;
+        let mut randomize = false;
         let mut open_isf = false;
         self.isf_tick();
         let ctx = ui.ctx().clone();
@@ -139,12 +140,23 @@ impl OzApp {
                 ui.checkbox(&mut g.auto, "Changer de motif automatiquement");
                 if ui
                     .button(with_icon(ic::DICE_FIVE, "Au hasard"))
-                    .on_hover_text("Passer tout de suite à un autre motif et une autre palette")
+                    .on_hover_text("Passer tout de suite à un autre motif ou un autre shader installé, et une autre palette")
                     .clicked()
                 {
                     next = true;
                 }
             });
+            if ui
+                .add_enabled(g.is_active(), egui::Button::new(with_icon(ic::DICE_FIVE, "Paramètres au hasard")))
+                .on_hover_text(
+                    "Garde le motif ou le shader, mais tire ses réglages au hasard : ceux du shader, \
+                     ou la vitesse, la taille, le détail et les couleurs d'un motif",
+                )
+                .on_disabled_hover_text("Choisissez d'abord un motif ou un shader")
+                .clicked()
+            {
+                randomize = true;
+            }
             fit_slider(ui, "Durée d'un motif", egui::Slider::new(&mut g.interval, 2.0..=120.0).suffix(" s"));
             fit_slider(ui, "Fondu", egui::Slider::new(&mut g.transition, 0.0..=10.0).suffix(" s"));
             if g.auto && g.is_active() {
@@ -153,6 +165,9 @@ impl OzApp {
         });
         if next {
             self.generator_next(sel);
+        }
+        if randomize {
+            self.generator_randomize(sel);
         }
         if open_isf {
             self.sub_tab[RightTab::Visuals as usize] = 8;

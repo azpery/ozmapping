@@ -165,9 +165,21 @@ impl OzApp {
     /// Générateur : passe le calque `i` sur un autre motif (et souvent une autre palette) au hasard.
     pub(super) fn generator_next(&mut self, i: usize) {
         let g = self.project.layers[i].generator;
+        // Shaders installés qui dessinent tout seuls (ni filtres ni transitions, qui ont besoin
+        // d'une image), sauf ceux que la carte graphique a refusés.
+        let broken = self.renderer.as_ref().map_or(Vec::new(), |r| r.lock().unwrap().isf_broken());
+        let shaders: Vec<Pattern> = crate::isf::all()
+            .iter()
+            .filter(|s| !s.filter && !s.transition && !broken.contains(&s.id))
+            .map(|s| Pattern::Isf(s.id))
+            .collect();
         // Pas « Chimie » au hasard : le bassin reste noir tant que l'iPad n'y a rien versé.
-        let patterns: Vec<Pattern> =
-            Pattern::ALL.into_iter().filter(|p| *p != Pattern::Off && *p != Pattern::Chemistry && *p != g.pattern).collect();
+        // Pas « Route cartoon » non plus : elle ne se lance qu'à la main (Visuels › Route).
+        let patterns: Vec<Pattern> = Pattern::ALL
+            .into_iter()
+            .chain(shaders)
+            .filter(|p| !matches!(p, Pattern::Off | Pattern::Chemistry | Pattern::Road) && *p != g.pattern)
+            .collect();
         let pattern = patterns[(self.next_random() % patterns.len() as u64) as usize];
         let palette = if self.next_random() % 10 < 7 {
             Palette::ALL[(self.next_random() % Palette::ALL.len() as u64) as usize]
@@ -180,6 +192,61 @@ impl OzApp {
         let rt = &mut self.layers[i];
         rt.gen_timer = 0.0;
         rt.gen_next_secs = Some(g.transition);
+    }
+
+    /// Générateur : tire au hasard les réglages du visuel du calque `i`. Pour un shader, ses
+    /// propres réglages (curseurs, cases, listes, couleurs, points) ; pour un motif, vitesse,
+    /// taille, détail et couleurs. Le motif, la palette et le mélange avec la vidéo ne bougent pas.
+    pub(super) fn generator_randomize(&mut self, i: usize) {
+        use crate::isf::InputKind;
+        let pattern = self.project.layers[i].generator.pattern;
+        if let Pattern::Isf(id) = pattern {
+            let Some(shader) = crate::isf::get(id) else { return };
+            let mut values = self.project.layers[i].isf_params.get(&shader.name).cloned().unwrap_or_default();
+            for input in &shader.inputs {
+                let mut v = input.default;
+                // Comme les curseurs : un réglage sans bornes va de son minimum à +1.
+                let pick = |k: usize, r: f32| {
+                    let (lo, hi) = (input.min[k], input.max[k]);
+                    lo + r * if hi > lo { hi - lo } else { 1.0 }
+                };
+                match &input.kind {
+                    InputKind::Float => v[0] = pick(0, self.random_unit()),
+                    InputKind::Bool => v[0] = (self.next_random() % 2) as f32,
+                    InputKind::Long { values: choices, .. } if !choices.is_empty() => {
+                        v[0] = choices[(self.next_random() % choices.len() as u64) as usize] as f32;
+                    }
+                    InputKind::Color => {
+                        for c in &mut v[..3] {
+                            *c = self.random_unit();
+                        }
+                    }
+                    InputKind::Point2D => {
+                        v[0] = pick(0, self.random_unit());
+                        v[1] = pick(1, self.random_unit());
+                    }
+                    _ => continue,
+                }
+                values.insert(input.name.clone(), v);
+            }
+            if !values.is_empty() {
+                self.project.layers[i].isf_params.insert(shader.name.clone(), values);
+            }
+            return;
+        }
+        let r: [f32; 5] = std::array::from_fn(|_| self.random_unit());
+        let g = &mut self.project.layers[i].generator;
+        // La vitesse garde son sens (à l'endroit ou à l'envers).
+        g.speed = (0.3 + 1.7 * r[0]) * if g.speed < 0.0 { -1.0 } else { 1.0 };
+        g.scale = 0.4 + 2.6 * r[1];
+        g.detail = r[2];
+        g.hue = r[3];
+        g.color_speed = -0.3 + 0.6 * r[4];
+    }
+
+    /// Nombre au hasard entre 0 et 1.
+    fn random_unit(&mut self) -> f32 {
+        (self.next_random() % 10_001) as f32 / 10_000.0
     }
 
     /// Mode Auto : passe le calque `i` sur un effet tiré au hasard.

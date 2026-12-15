@@ -1,4 +1,4 @@
-//! LEDs pilotées par des contrôleurs WLED (ESP32).
+//! LEDs pilotées par des contrôleurs WLED (ESP32) ou PixLite (Advatek).
 //!
 //! On modélise l'installation en 3D (colonnes, bandes, anneaux, matrices, spirales posés dans
 //! la salle), on la teste dans le simulateur, puis on envoie les couleurs aux WLED en DDP
@@ -10,6 +10,11 @@
 //! éléments branchés sur une même sortie se suivent dans l'ordre de la liste.
 //! « Envoyer la configuration » écrit ces sorties dans WLED (pins, longueurs, ordre des
 //! couleurs), redémarre le contrôleur et crée un segment par élément.
+//!
+//! Un PixLite reçoit les mêmes couleurs en Art-Net ou en sACN (E1.31) : les LEDs se suivent
+//! à partir d'un premier univers, 170 LEDs par univers. Il ne se configure pas d'ici : on
+//! reporte dans son interface l'univers et le canal de départ de chaque sortie, affichés
+//! dans l'onglet Contrôleurs.
 
 use std::collections::HashMap;
 use std::io::{Read, Write as _};
@@ -43,6 +48,50 @@ pub const MODELS: [(&str, &[Option<u8>]); 4] = [
     ("Gledopto 4 sorties", &[None, None, None, None]),
     ("Gledopto 6 sorties", &[None, None, None, None, None, None]),
 ];
+
+/// Modèles de PixLite proposés : nom, nombre de sorties.
+pub const PIXLITE_MODELS: [(&str, usize); 4] =
+    [("PixLite 4 sorties", 4), ("PixLite 8 sorties", 8), ("PixLite 16 sorties", 16), ("PixLite 32 sorties", 32)];
+/// LEDs RGB par univers (510 canaux : une LED n'est jamais coupée entre deux univers).
+pub const PIXELS_PER_UNIVERSE: usize = 170;
+
+/// Façon d'envoyer les couleurs à un contrôleur.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Protocol {
+    /// WLED : DDP (UDP, port 4048).
+    #[default]
+    Ddp,
+    /// PixLite : Art-Net (UDP, port 6454).
+    ArtNet,
+    /// PixLite : sACN / E1.31 (UDP, port 5568).
+    Sacn,
+}
+
+impl Protocol {
+    /// Protocoles d'un PixLite.
+    pub const PIXLITE: [Protocol; 2] = [Protocol::ArtNet, Protocol::Sacn];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Protocol::Ddp => "DDP",
+            Protocol::ArtNet => "Art-Net",
+            Protocol::Sacn => "sACN (E1.31)",
+        }
+    }
+
+    pub fn port(self) -> u16 {
+        match self {
+            Protocol::Ddp => DDP_PORT,
+            Protocol::ArtNet => 6454,
+            Protocol::Sacn => 5568,
+        }
+    }
+
+    /// Plus petit numéro d'univers (Art-Net compte à partir de 0, sACN à partir de 1).
+    pub fn first_universe(self) -> u16 {
+        u16::from(self == Protocol::Sacn)
+    }
+}
 
 // ---------------------------------------------------------------- modèle (enregistré dans le projet)
 
@@ -143,6 +192,10 @@ pub struct Controller {
     /// Modèle choisi (nom dans `MODELS`). Vide dans les anciens projets : on le retrouve par les pins.
     #[serde(default)]
     pub model: String,
+    /// DDP : contrôleur WLED. Art-Net ou sACN : PixLite.
+    pub protocol: Protocol,
+    /// PixLite : univers de la première LED, tel qu'on le saisit dans le PixLite.
+    pub universe: u16,
 }
 
 impl Default for Controller {
@@ -161,11 +214,55 @@ impl Controller {
             order: 1,
             enabled: true,
             model: MODELS[model.min(MODELS.len() - 1)].0.into(),
+            protocol: Protocol::Ddp,
+            universe: 1,
         }
+    }
+
+    /// PixLite (modèle : index dans `PIXLITE_MODELS`), en Art-Net à partir de l'univers 1.
+    pub fn pixlite(id: u32, name: &str, model: usize) -> Self {
+        let mut c = Self::new(id, name, 0);
+        c.set_pixlite(model);
+        c
+    }
+
+    /// Fait de ce contrôleur un PixLite du modèle donné (garde son protocole s'il en était déjà un).
+    pub fn set_pixlite(&mut self, model: usize) {
+        let (name, outputs) = PIXLITE_MODELS[model.min(PIXLITE_MODELS.len() - 1)];
+        self.pins = vec![None; outputs];
+        self.model = name.into();
+        if !self.is_pixlite() {
+            self.protocol = Protocol::ArtNet;
+        }
+        self.universe = self.universe.max(self.protocol.first_universe());
+    }
+
+    /// Fait de ce contrôleur un WLED du modèle donné (index dans `MODELS`).
+    pub fn set_wled(&mut self, model: usize) {
+        let (name, pins) = MODELS[model.min(MODELS.len() - 1)];
+        self.pins = pins.to_vec();
+        self.model = name.into();
+        self.protocol = Protocol::Ddp;
+    }
+
+    pub fn is_pixlite(&self) -> bool {
+        self.protocol != Protocol::Ddp
+    }
+
+    /// PixLite : univers et canal (1-510) de la LED d'adresse `address`.
+    pub fn dmx_address(&self, address: usize) -> (usize, usize) {
+        (usize::from(self.universe) + address / PIXELS_PER_UNIVERSE, address % PIXELS_PER_UNIVERSE * 3 + 1)
     }
 
     /// Nom du modèle à afficher : celui choisi, sinon celui dont les pins sont les mêmes.
     pub fn model_name(&self) -> Option<&'static str> {
+        if self.is_pixlite() {
+            return PIXLITE_MODELS
+                .iter()
+                .find(|(name, _)| *name == self.model)
+                .or_else(|| PIXLITE_MODELS.iter().find(|(_, n)| *n == self.pins.len()))
+                .map(|(name, _)| *name);
+        }
         MODELS
             .iter()
             .find(|(name, _)| *name == self.model)
@@ -1919,7 +2016,8 @@ pub struct SoundReact {
     pub follow: f32,
     /// Flash sur les temps : allumées sur le temps, puis elles retombent (0 à 1).
     pub flash: f32,
-    /// Les basses (le kick) plutôt que tout le son.
+    /// Le kick seul (les coups de grosse caisse détectés, pas la ligne de basse) plutôt que
+    /// tout le son.
     pub bass: bool,
     /// Réaction au son allumée (éteinte : le son n'agit plus, les réglages sont gardés).
     pub on: bool,
@@ -1937,9 +2035,11 @@ impl SoundReact {
         if !self.on {
             return 1.0;
         }
-        let lv = if self.bass { m.bass } else { m.level }.clamp(0.0, 1.0);
-        let follow = 1.0 - self.follow.clamp(0.0, 1.0) * (1.0 - lv);
-        let flash = 1.0 - self.flash.clamp(0.0, 1.0) * (1.0 - m.env.clamp(0.0, 1.0));
+        // Kick seul : tout part des coups de grosse caisse (une ligne de basse, une voix ou une
+        // caisse claire ne font rien). Sinon : le volume du son et les temps de l'onglet Rythme.
+        let (lv, env) = if self.bass { (m.kick, m.kick) } else { (m.level, m.env) };
+        let follow = 1.0 - self.follow.clamp(0.0, 1.0) * (1.0 - lv.clamp(0.0, 1.0));
+        let flash = 1.0 - self.flash.clamp(0.0, 1.0) * (1.0 - env.clamp(0.0, 1.0));
         follow * flash
     }
 }
@@ -2231,9 +2331,10 @@ impl VideoIn<'_> {
 pub struct Music {
     pub beat: f32,
     pub level: f32,
-    /// Enveloppe du dernier temps (1 au temps, retombe vers 0) et niveau des basses (0-1).
+    /// Enveloppe du dernier temps (1 au temps, retombe vers 0), et celle du dernier coup de
+    /// grosse caisse.
     pub env: f32,
-    pub bass: f32,
+    pub kick: f32,
 }
 
 /// Couleur d'une LED dans un scénario : groupe `g` sur `n`, position `u` (0-1) le long de son
@@ -2541,6 +2642,11 @@ impl LedSetup {
         }
         self.brightness = self.brightness.clamp(0.0, 1.0);
         self.fps = self.fps.clamp(5, 60);
+        for c in &mut self.controllers {
+            // Art-Net : univers sur 15 bits ; sACN : de 1 à 63999.
+            let max = if c.protocol == Protocol::Sacn { 63_999 } else { 32_767 };
+            c.universe = c.universe.clamp(c.protocol.first_universe(), max);
+        }
     }
 
     pub fn controller_index(&self, id: u32) -> Option<usize> {
@@ -3204,9 +3310,29 @@ pub fn ddp_packets(rgb: &[u8], seq: u8) -> Vec<Vec<u8>> {
     out
 }
 
+/// Paquets Art-Net ou sACN pour une image RGB complète : 170 LEDs par univers, à partir de
+/// l'univers `first`. Le dernier univers est complété par du noir.
+pub fn universe_packets(rgb: &[u8], protocol: Protocol, first: u16, seq: u8) -> Vec<Vec<u8>> {
+    rgb.chunks(PIXELS_PER_UNIVERSE * 3)
+        .enumerate()
+        .filter_map(|(i, chunk)| {
+            let universe = u16::try_from(usize::from(first) + i).ok()?;
+            let mut data = [0u8; 512];
+            data[..chunk.len()].copy_from_slice(chunk);
+            Some(match protocol {
+                // Art-Net : le numéro de séquence 0 veut dire « sans séquence ».
+                Protocol::Sacn => crate::dmx::sacn_packet(universe, seq, &data, b"OZ-Mapping-LEDs!"),
+                _ => crate::dmx::artnet_packet(universe, seq % 255 + 1, &data),
+            })
+        })
+        .collect()
+}
+
 /// Image à envoyer à un contrôleur.
 struct Packet {
     host: String,
+    protocol: Protocol,
+    universe: u16,
     rgb: Vec<u8>,
     seq: u8,
 }
@@ -3236,9 +3362,15 @@ impl Sender {
     }
 
     /// Envoie une image (RGB) à un contrôleur ; perdue si l'envoi a du retard.
-    pub fn send(&mut self, host: &str, rgb: Vec<u8>) {
-        self.seq = self.seq % 15 + 1;
-        let _ = self.tx.try_send(Packet { host: host.trim().to_owned(), rgb, seq: self.seq });
+    pub fn send(&mut self, c: &Controller, rgb: Vec<u8>) {
+        self.seq = self.seq.wrapping_add(1);
+        let _ = self.tx.try_send(Packet {
+            host: c.host.trim().to_owned(),
+            protocol: c.protocol,
+            universe: c.universe,
+            rgb,
+            seq: self.seq,
+        });
     }
 }
 
@@ -3282,9 +3414,17 @@ fn send_loop(rx: Receiver<Packet>, status: Arc<Mutex<HashMap<String, Result<Inst
                 None
             }
         };
-        let Some(addr) = addr else { continue };
+        let Some(mut addr) = addr else { continue };
+        // Le port suit le protocole, sauf s'il est écrit dans l'adresse (« hôte:port »).
+        if !p.host.contains(':') {
+            addr.set_port(p.protocol.port());
+        }
+        let packets = match p.protocol {
+            Protocol::Ddp => ddp_packets(&p.rgb, p.seq % 15 + 1),
+            proto => universe_packets(&p.rgb, proto, p.universe, p.seq),
+        };
         let mut res = Ok(Instant::now());
-        for pkt in ddp_packets(&p.rgb, p.seq) {
+        for pkt in packets {
             if let Err(e) = socket.send_to(&pkt, addr) {
                 res = Err(format!("envoi : {e}"));
                 break;
@@ -3590,7 +3730,7 @@ mod tests {
         s.fixtures[2].group = 0;
         let leds = s.leds();
         let lit = (0..40).any(|k| {
-            let music = Music { beat: k as f32 * 0.25, level: 0.8, env: 0.5, bass: 0.8 };
+            let music = Music { beat: k as f32 * 0.25, level: 0.8, env: 0.5, kick: 0.8 };
             colors(&s, &leds, &VideoIn::default(), k as f32 * 0.25, 1.0, None, music).iter().any(|c| c.iter().any(|&v| v > 0))
         });
         assert!(lit, "le scénario doit allumer des LEDs sans groupe");
@@ -3673,6 +3813,41 @@ mod tests {
     }
 
     #[test]
+    fn pixlite_universes_hold_170_leds() {
+        // 400 LEDs : deux univers pleins et un troisième de 60 LEDs, à partir de l'univers 5.
+        let rgb: Vec<u8> = (0..400 * 3).map(|i| (i % 251) as u8).collect();
+        let a = universe_packets(&rgb, Protocol::ArtNet, 5, 255);
+        assert_eq!(a.len(), 3);
+        assert_eq!(&a[0][..8], b"Art-Net\0");
+        assert_eq!((a[0][14], a[2][14]), (5, 7));
+        // Séquence jamais nulle en Art-Net.
+        assert_eq!(a[0][12], 1);
+        assert_eq!(a[1][18..18 + 510], rgb[510..1020]);
+        assert_eq!(a[2][18 + 179], rgb[1020 + 179]);
+        assert!(a[2][18 + 180..].iter().all(|v| *v == 0));
+        let s = universe_packets(&rgb, Protocol::Sacn, 5, 9);
+        assert_eq!(s.len(), 3);
+        assert_eq!(u16::from_be_bytes(s[1][113..115].try_into().unwrap()), 6);
+        assert_eq!(s[1][126..126 + 510], rgb[510..1020]);
+    }
+
+    #[test]
+    fn pixlite_addresses_and_model() {
+        let mut c = Controller::pixlite(1, "PixLite", 2);
+        assert_eq!((c.pins.len(), c.protocol, c.universe), (16, Protocol::ArtNet, 1));
+        assert_eq!(c.model_name(), Some("PixLite 16 sorties"));
+        assert_eq!(c.dmx_address(0), (1, 1));
+        assert_eq!(c.dmx_address(169), (1, 508));
+        assert_eq!(c.dmx_address(170), (2, 1));
+        assert_eq!(c.dmx_address(400), (3, 181));
+        // Un ancien projet (sans protocole) reste un WLED.
+        let old: Controller = serde_json::from_str(r#"{"id": 3, "name": "ESP", "host": "1.2.3.4"}"#).unwrap();
+        assert!(!old.is_pixlite());
+        c.set_wled(0);
+        assert_eq!((c.protocol, c.pins.len()), (Protocol::Ddp, 8));
+    }
+
+    #[test]
     fn layout_follows_outputs() {
         let mut s = LedSetup::default();
         s.columns_example();
@@ -3709,7 +3884,7 @@ mod tests {
         rx.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
         let mut n = 0;
         for _ in 0..30 {
-            tx.send(&format!("127.0.0.1:{port}"), vec![1, 2, 3, 4, 5, 6]);
+            tx.send(&Controller { host: format!("127.0.0.1:{port}"), ..Controller::default() }, vec![1, 2, 3, 4, 5, 6]);
             if let Ok(k) = rx.recv(&mut buf) {
                 n = k;
                 break;
@@ -3846,12 +4021,19 @@ mod tests {
     #[test]
     fn leds_follow_the_sound() {
         let r = SoundReact { follow: 1.0, flash: 0.0, bass: true, on: true };
-        let quiet = Music { bass: 0.1, ..Music::default() };
-        let loud = Music { bass: 0.9, ..Music::default() };
+        let quiet = Music { kick: 0.1, ..Music::default() };
+        let loud = Music { kick: 0.9, ..Music::default() };
         assert!(r.factor(&quiet) < 0.2 && r.factor(&loud) > 0.8);
+        // Kick seul : un son fort ou un temps sans coup de grosse caisse ne font rien.
+        let no_kick = Music { level: 1.0, env: 1.0, kick: 0.0, ..Music::default() };
+        assert!(r.factor(&no_kick) < 0.01);
         let f = SoundReact { follow: 0.0, flash: 1.0, bass: true, on: true };
-        assert!(f.factor(&Music { env: 1.0, ..Music::default() }) > 0.99);
-        assert!(f.factor(&Music { env: 0.0, ..Music::default() }) < 0.01);
+        assert!(f.factor(&Music { kick: 1.0, ..Music::default() }) > 0.99);
+        assert!(f.factor(&no_kick) < 0.01);
+        // Tout le son : le volume et les temps.
+        let all = SoundReact { follow: 0.0, flash: 1.0, bass: false, on: true };
+        assert!(all.factor(&no_kick) > 0.99);
+        assert!(all.factor(&Music { kick: 1.0, ..Music::default() }) < 0.01);
         assert!((SoundReact::default().factor(&quiet) - 1.0).abs() < 1e-6);
         // Éteinte : plus d'effet du son, réglages gardés.
         let off = SoundReact { on: false, ..r };
