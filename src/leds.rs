@@ -289,16 +289,20 @@ pub enum FixtureKind {
     Spiral,
     /// Tracé libre dessiné point par point (`points`), LEDs réparties régulièrement dessus.
     Path,
+    /// Ciel étoilé : `count` LEDs semées au hasard sur un rectangle horizontal au plafond
+    /// (largeur × profondeur = `size`, centré sur `pos`).
+    Sky,
 }
 
 impl FixtureKind {
-    pub const ALL: [FixtureKind; 7] = [
+    pub const ALL: [FixtureKind; 8] = [
         FixtureKind::Column,
         FixtureKind::Strip,
         FixtureKind::Ring,
         FixtureKind::Arch,
         FixtureKind::Matrix,
         FixtureKind::Spiral,
+        FixtureKind::Sky,
         FixtureKind::Path,
     ];
 
@@ -311,6 +315,7 @@ impl FixtureKind {
             FixtureKind::Matrix => "Matrice",
             FixtureKind::Spiral => "Spirale",
             FixtureKind::Path => "Tracé libre",
+            FixtureKind::Sky => "Ciel étoilé",
         }
     }
 }
@@ -386,6 +391,7 @@ impl Fixture {
             FixtureKind::Matrix => Self { pos: [0.0, 1.5, 2.0], size: [1.0, 1.0], ..base },
             FixtureKind::Spiral => Self { size: [0.4, 2.0], count: 150, ..base },
             FixtureKind::Path => Self { count: 60, ..base },
+            FixtureKind::Sky => Self { pos: [0.0, 2.6, 3.0], size: [4.0, 4.0], count: 200, ..base },
         }
     }
 
@@ -437,6 +443,7 @@ impl Fixture {
                     [a.sin() * self.size[0], t * self.size[1], a.cos() * self.size[0]]
                 })
                 .collect(),
+            FixtureKind::Sky => self.sky_points(n),
             FixtureKind::Path => {
                 let pts = self.path();
                 let total = path_length(&pts);
@@ -464,6 +471,33 @@ impl Fixture {
 }
 
 impl Fixture {
+    /// Étoiles du ciel étoilé : semées au hasard (toujours pareil pour un même élément), puis
+    /// rangées en allers-retours le long de la largeur, comme le fil qui les relie.
+    fn sky_points(&self, n: usize) -> Vec<[f32; 3]> {
+        let bands = ((n as f32 / 8.0).sqrt().round() as usize).max(1);
+        let mut stars: Vec<(usize, f32, f32)> = (0..n as u32)
+            .map(|i| {
+                let (x, z) = (hash01(self.id, i, 21), hash01(self.id, i, 22));
+                (((z * bands as f32) as usize).min(bands - 1), x, z)
+            })
+            .collect();
+        stars.sort_by(|a, b| {
+            let x = if a.0 % 2 == 0 { a.1.total_cmp(&b.1) } else { b.1.total_cmp(&a.1) };
+            a.0.cmp(&b.0).then(x)
+        });
+        stars.into_iter().map(|(_, x, z)| [(x - 0.5) * self.size[0], 0.0, (z - 0.5) * self.size[1]]).collect()
+    }
+
+    /// Coins du ciel étoilé dans la salle (son cadre, pour le dessiner).
+    pub fn sky_corners(&self) -> [[f32; 3]; 4] {
+        let (w, d) = (self.size[0] / 2.0, self.size[1] / 2.0);
+        let m = rotation(self.rot);
+        [[-w, 0.0, -d], [w, 0.0, -d], [w, 0.0, d], [-w, 0.0, d]].map(|p| {
+            let q = mat_mul(&m, p);
+            [q[0] + self.pos[0], q[1] + self.pos[1], q[2] + self.pos[2]]
+        })
+    }
+
     /// Points du tracé libre (le premier répété à la fin si la boucle est fermée).
     pub fn path(&self) -> Vec<[f32; 3]> {
         let mut pts = self.points.clone();
@@ -735,6 +769,23 @@ pub fn scenario_slots(setup: &LedSetup) -> (Vec<usize>, usize) {
         })
         .collect();
     (slots, n.max(1))
+}
+
+/// Rang de chaque élément dans son groupe de bandeaux, et taille de ce groupe : un groupe qui a
+/// son propre effet le joue entre ses bandeaux (la vague passe de l'un à l'autre), chacun
+/// comptant comme un groupe. Élément sans groupe : seul.
+pub fn inner_slots(setup: &LedSetup) -> Vec<(usize, usize)> {
+    let mut size: HashMap<u32, usize> = HashMap::new();
+    let ranks: Vec<usize> = setup
+        .fixtures
+        .iter()
+        .map(|f| {
+            let n = size.entry(f.group).or_insert(0);
+            *n += 1;
+            *n - 1
+        })
+        .collect();
+    setup.fixtures.iter().zip(ranks).map(|(f, r)| if f.group == 0 { (0, 1) } else { (r, size[&f.group]) }).collect()
 }
 
 /// Parties d'une scène à importer d'un autre projet.
@@ -2061,6 +2112,8 @@ pub struct GroupEffect {
     pub output: Option<usize>,
     /// Palette du scénario du groupe (automatique : celle de l'effet général).
     pub palette: Palette,
+    /// Réglages de l'effet du groupe (vitesse, taille, couleurs, miroir) : les siens.
+    pub tune: Tune,
 }
 
 impl Default for GroupEffect {
@@ -2073,6 +2126,7 @@ impl Default for GroupEffect {
             sound: true,
             output: None,
             palette: Palette::Auto,
+            tune: Tune::default(),
         }
     }
 }
@@ -2124,10 +2178,12 @@ pub enum ScenarioKind {
     Strobe,
     /// Tout le bandeau pulse avec le son (ou le tempo).
     Pulse,
+    /// Ciel étoilé : chaque LED est une étoile, plus ou moins brillante, qui scintille doucement.
+    Stars,
 }
 
 impl ScenarioKind {
-    pub const ALL: [ScenarioKind; 22] = [
+    pub const ALL: [ScenarioKind; 23] = [
         ScenarioKind::Sequence,
         ScenarioKind::HeartBeat,
         ScenarioKind::Wave,
@@ -2150,6 +2206,7 @@ impl ScenarioKind {
         ScenarioKind::Lightning,
         ScenarioKind::Strobe,
         ScenarioKind::Pulse,
+        ScenarioKind::Stars,
     ];
 
     /// Effets qui clignotent fort : jamais tirés au hasard par l'enchaînement.
@@ -2181,30 +2238,195 @@ impl ScenarioKind {
             ScenarioKind::Lightning => "Éclairs",
             ScenarioKind::Strobe => "Stroboscope (sur les temps)",
             ScenarioKind::Pulse => "Pulsation (son)",
+            ScenarioKind::Stars => "Ciel étoilé",
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "ScenarioFile")]
 pub struct ScenarioSettings {
     pub kind: ScenarioKind,
-    /// Vitesse (1 : normale).
-    pub speed: f32,
     /// Calé sur le tempo de l'onglet Rythme (sinon : 120 BPM).
     pub sync: bool,
-    /// Enchaîne les scénarios au hasard, avec un fondu, toutes les `chain_secs` secondes.
+    /// Enchaîne les scénarios au hasard, avec un fondu de `chain_fade` secondes, toutes les
+    /// `chain_secs` secondes.
     pub chain: bool,
     pub chain_secs: f32,
-    /// Comètes en même temps.
-    pub comets: u32,
+    pub chain_fade: f32,
     /// Palette de couleurs des scénarios.
     pub palette: Palette,
+    /// Réglages de l'effet général.
+    pub tune: Tune,
+}
+
+/// Scénario tel qu'il est écrit dans un fichier : avant les réglages par effet, `speed` et
+/// `comets` étaient à côté de `kind` ; ils sont repris dans `tune`.
+#[derive(Deserialize)]
+#[serde(default)]
+struct ScenarioFile {
+    kind: ScenarioKind,
+    sync: bool,
+    chain: bool,
+    chain_secs: f32,
+    chain_fade: f32,
+    palette: Palette,
+    tune: Tune,
+    /// Anciens fichiers seulement (absents : NaN et 0). Pas d'`Option` : en RON, le format de
+    /// la session, une valeur nue ne se relit pas dans une `Option`.
+    speed: f32,
+    comets: u32,
+}
+
+impl Default for ScenarioFile {
+    fn default() -> Self {
+        let d = ScenarioSettings::default();
+        Self { kind: d.kind, sync: d.sync, chain: d.chain, chain_secs: d.chain_secs, chain_fade: d.chain_fade, palette: d.palette, tune: d.tune, speed: f32::NAN, comets: 0 }
+    }
+}
+
+impl From<ScenarioFile> for ScenarioSettings {
+    fn from(f: ScenarioFile) -> Self {
+        let mut tune = f.tune;
+        if !f.speed.is_nan() {
+            tune.speed = f.speed;
+        }
+        if f.comets > 0 {
+            tune.comets = f.comets;
+        }
+        Self { kind: f.kind, sync: f.sync, chain: f.chain, chain_secs: f.chain_secs, chain_fade: f.chain_fade, palette: f.palette, tune }
+    }
 }
 
 impl Default for ScenarioSettings {
     fn default() -> Self {
-        Self { kind: ScenarioKind::Sequence, speed: 1.0, sync: true, chain: false, chain_secs: 30.0, comets: 4, palette: Palette::Auto }
+        Self { kind: ScenarioKind::Sequence, sync: true, chain: false, chain_secs: 30.0, chain_fade: 1.0, palette: Palette::Auto, tune: Tune::default() }
+    }
+}
+
+/// Miroirs des effets LED (plusieurs à la fois si on veut).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LedMirror {
+    /// Chaque bandeau joue l'effet en symétrie autour de son milieu.
+    pub strip: bool,
+    /// Les groupes jouent en symétrie : le premier avec le dernier, et ainsi de suite.
+    pub groups: bool,
+    /// Symétrie gauche ↔ droite, haut ↔ bas (image de la sortie, arc-en-ciel, balayages).
+    pub x: bool,
+    pub y: bool,
+}
+
+/// Réglages d'un effet LED : ceux de l'effet général, ou ceux d'un groupe qui a son effet.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tune {
+    /// Vitesse (1 : normale).
+    pub speed: f32,
+    /// Comètes en même temps.
+    pub comets: u32,
+    /// Taille du motif (1 : normale) : longueur des comètes, largeur du scanner, étirement de
+    /// l'arc-en-ciel… selon l'effet (voir `Source::knobs`).
+    pub size: f32,
+    /// Quantité (1 : normale) : étincelles, gouttes, balles, éclairs… selon l'effet.
+    pub density: f32,
+    /// Décalage des couleurs (0-1 : un tour de la roue des teintes) et sa rotation par seconde.
+    pub hue: f32,
+    pub color_speed: f32,
+    /// Saturation (0 : blanc et gris, 1 : couleurs de l'effet, 2 : plus vives).
+    pub saturation: f32,
+    /// Sens inversé le long des bandeaux.
+    pub reverse: bool,
+    pub mirror: LedMirror,
+}
+
+impl Default for Tune {
+    fn default() -> Self {
+        Self { speed: 1.0, comets: 4, size: 1.0, density: 1.0, hue: 0.0, color_speed: 0.0, saturation: 1.0, reverse: false, mirror: LedMirror::default() }
+    }
+}
+
+impl Tune {
+    /// Couleur après le décalage de teinte et la saturation (`secs` : temps réel).
+    fn recolor(&self, c: [f32; 3], secs: f32) -> [f32; 3] {
+        let turn = self.hue + self.color_speed * secs;
+        let mut c = c;
+        if turn != 0.0 {
+            // Rotation autour de l'axe des gris : le blanc reste blanc.
+            let (s, k) = (turn * std::f32::consts::TAU).sin_cos();
+            let (a, b) = ((1.0 - k) / 3.0, s / 3f32.sqrt());
+            let [r, g, bl] = c;
+            c = [
+                r * (k + a) + g * (a - b) + bl * (a + b),
+                r * (a + b) + g * (k + a) + bl * (a - b),
+                r * (a - b) + g * (a + b) + bl * (k + a),
+            ];
+        }
+        if self.saturation != 1.0 {
+            let l = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+            c = c.map(|v| l + (v - l) * self.saturation.clamp(0.0, 3.0));
+        }
+        c.map(|v| v.clamp(0.0, 255.0))
+    }
+
+    fn recolors(&self) -> bool {
+        self.hue != 0.0 || self.color_speed != 0.0 || self.saturation != 1.0
+    }
+}
+
+/// Réglages qu'un effet utilise : l'interface ne montre que ceux-là, avec leur nom pour cet effet.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Knobs {
+    pub speed: bool,
+    pub size: Option<&'static str>,
+    pub density: Option<&'static str>,
+    pub comets: bool,
+    /// L'effet prend ses couleurs dans la palette.
+    pub palette: bool,
+    /// L'effet suit le sens des bandeaux (sens inversé, miroir le long des bandeaux).
+    pub along: bool,
+    /// L'effet dépend de la place dans la salle (miroirs gauche ↔ droite, haut ↔ bas).
+    pub spatial: bool,
+    /// L'effet joue d'un groupe à l'autre (miroir entre les groupes).
+    pub groups: bool,
+}
+
+impl Source {
+    /// Réglages utiles à cet effet (`kind` : le scénario, si c'en est un).
+    pub fn knobs(self, kind: ScenarioKind) -> Knobs {
+        use ScenarioKind as K;
+        let k = Knobs::default();
+        match self {
+            Source::Video => Knobs { spatial: true, ..k },
+            Source::Rainbow => Knobs { speed: true, size: Some("Étirement"), spatial: true, ..k },
+            Source::Chase => Knobs { speed: true, size: Some("Longueur de la traîne"), along: true, ..k },
+            Source::SweepX | Source::SweepY | Source::SweepZ => Knobs { speed: true, size: Some("Largeur du plan"), spatial: true, ..k },
+            Source::Scenario => {
+                let k = Knobs { speed: true, palette: true, along: true, groups: true, ..k };
+                match kind {
+                    K::Sequence => Knobs { size: Some("Traîne"), along: false, ..k },
+                    K::HeartBeat | K::Breathe | K::Pulse => Knobs { along: false, ..k },
+                    K::Wave | K::WaveColors => Knobs { size: Some("Longueur de la vague"), along: false, ..k },
+                    K::Rainbow | K::Gradient => Knobs { size: Some("Étirement"), ..k },
+                    K::Comets => Knobs { size: Some("Longueur des comètes"), comets: true, ..k },
+                    K::Sparkles => Knobs { density: Some("Quantité d'étincelles"), ..k },
+                    K::Sound => Knobs { size: Some("Hauteur"), ..k },
+                    K::Fire => Knobs { size: Some("Hauteur des flammes"), ..k },
+                    K::Meteor => Knobs { size: Some("Longueur de la traîne"), ..k },
+                    K::Twinkle => Knobs { density: Some("Quantité de LEDs allumées"), ..k },
+                    K::Scanner => Knobs { size: Some("Largeur du point"), ..k },
+                    K::TheaterChase => Knobs { size: Some("Écart entre les LEDs"), ..k },
+                    K::Ripple => Knobs { size: Some("Épaisseur des ondes"), ..k },
+                    K::Plasma => Knobs { size: Some("Taille du motif"), ..k },
+                    K::Bounce => Knobs { size: Some("Taille des balles"), density: Some("Nombre de balles"), ..k },
+                    K::Rain => Knobs { size: Some("Longueur des gouttes"), density: Some("Nombre de gouttes"), ..k },
+                    K::Lightning => Knobs { density: Some("Fréquence des éclairs"), along: false, ..k },
+                    K::Strobe => Knobs { size: Some("Durée du flash"), along: false, ..k },
+                    K::Stars => Knobs { density: Some("Quantité d'étoiles"), along: false, groups: false, ..k },
+                }
+            }
+            Source::VideoAverage | Source::Solid | Source::Identify | Source::Off => k,
+        }
     }
 }
 
@@ -2344,7 +2566,7 @@ pub struct Music {
 /// `t` : temps en battements (vitesse comprise) ; `secs` : temps réel ; `level` : niveau du son.
 #[allow(clippy::too_many_arguments)]
 fn scenario_color(
-    sc: &ScenarioSettings,
+    sc: &Tune,
     kind: ScenarioKind,
     palette: Palette,
     g: usize,
@@ -2365,6 +2587,10 @@ fn scenario_color(
     let col = |x: f32| if auto { hue(x) } else { palette.cycle(x * 2.0) };
     let scale = |c: [f32; 3], b: f32| c.map(|v| v * b.clamp(0.0, 1.0));
     let spd = sc.speed.max(0.05);
+    // Taille du motif et quantité (1 : comme prévu par l'effet).
+    let sz = sc.size.clamp(0.1, 8.0);
+    let dn = sc.density.clamp(0.0, 8.0);
+    let count = |base: f32| (base * dn).round().clamp(1.0, 16.0) as u32;
     // Bruit lisse dans le temps, propre à chaque LED (0-1).
     let smooth = |seed: u32, x: f32| {
         let (k, f) = (x.floor(), x.fract());
@@ -2387,7 +2613,7 @@ fn scenario_color(
         ScenarioKind::Sequence => {
             // Deux groupes par temps ; chacun s'éteint doucement derrière le suivant.
             let phase = (t * 2.0 - gf).rem_euclid(nf);
-            let b = if phase < 1.0 { 1.0 } else { (1.0 - (phase - 1.0) / 2.0).max(0.0).powi(2) };
+            let b = if phase < 1.0 { 1.0 } else { (1.0 - (phase - 1.0) / (2.0 * sz)).max(0.0).powi(2) };
             scale(pal, b)
         }
         ScenarioKind::HeartBeat => {
@@ -2402,14 +2628,14 @@ fn scenario_color(
             scale(pal, b)
         }
         ScenarioKind::Wave => {
-            let b = (0.5 + 0.5 * ((t * 0.5 - gf / nf) * TAU).sin()).powf(1.5);
+            let b = (0.5 + 0.5 * ((t * 0.5 - gf / nf / sz) * TAU).sin()).powf(1.5);
             scale(pal, b)
         }
         ScenarioKind::WaveColors => {
-            let b = (0.5 + 0.5 * ((t * 0.5 - gf / nf) * TAU).sin()).powf(1.5);
+            let b = (0.5 + 0.5 * ((t * 0.5 - gf / nf / sz) * TAU).sin()).powf(1.5);
             scale(col(gf / nf * 0.4 + t * 0.05), b)
         }
-        ScenarioKind::Rainbow => col(u * 0.5 + gf * 0.07 - t * 0.25),
+        ScenarioKind::Rainbow => col((u * 0.5 + gf * 0.07) / sz - t * 0.25),
         ScenarioKind::Comets => {
             // Chaque comète parcourt les groupes dans l'ordre, un bandeau dans un sens, le suivant dans l'autre.
             let k_n = sc.comets.clamp(1, 32);
@@ -2421,7 +2647,7 @@ fn scenario_color(
                     continue;
                 }
                 let cu = if cg % 2 == 1 { 1.0 - pos.fract() } else { pos.fract() };
-                let b = (-((u - cu) / 0.035).powi(2)).exp();
+                let b = (-((u - cu) / (0.035 * sz)).powi(2)).exp();
                 let c = scale(col(k as f32 / k_n as f32), b);
                 for i in 0..3 {
                     best[i] = best[i].max(c[i]);
@@ -2431,7 +2657,7 @@ fn scenario_color(
         }
         ScenarioKind::Sparkles => {
             let frame = (secs * 20.0 * sc.speed.max(0.1)) as u32;
-            if hash01(id, frame, 77) < 0.08 {
+            if hash01(id, frame, 77) < 0.08 * dn {
                 if auto { [255.0; 3] } else { palette.at(hash01(id, frame, 78)) }
             } else {
                 [0.0; 3]
@@ -2440,7 +2666,7 @@ fn scenario_color(
         ScenarioKind::Sound => {
             // Sans son, le tempo donne le niveau.
             let lv = level.max((-(t.fract()) * 4.0).exp() * 0.8);
-            let h = lv * (0.4 + 0.6 * (gf + 1.0) / nf);
+            let h = lv * (0.4 + 0.6 * (gf + 1.0) / nf) * sz;
             let d = (u - 0.5).abs() * 2.0;
             if d <= h { col(d * 0.6 + secs * 0.1) } else { [0.0; 3] }
         }
@@ -2448,7 +2674,7 @@ fn scenario_color(
             // Chaleur forte en bas, qui faiblit en montant et vacille.
             let flicker = smooth(id, secs * 7.0 * spd) - 0.5;
             let rise = smooth(g as u32 + 1000, secs * 2.0 * spd) * 0.25;
-            let heat = ((1.0 - u) * 1.05 + rise - 0.15 + flicker * 0.55).clamp(0.0, 1.0);
+            let heat = ((1.0 - u / sz) * 1.05 + rise - 0.15 + flicker * 0.55).clamp(0.0, 1.0);
             let c = if auto { Palette::Fire.at(heat) } else { palette.at(heat) };
             scale(c, heat.powf(0.6))
         }
@@ -2456,13 +2682,14 @@ fn scenario_color(
             // Tête qui descend le bandeau, traîne qui s'effiloche au hasard.
             let head = (t * 0.25 + gf * 0.137).fract() * 1.4 - 0.2;
             let d = head - u;
-            if !(0.0..0.4).contains(&d) {
+            let trail = 0.4 * sz;
+            if !(0.0..trail).contains(&d) {
                 return [0.0; 3];
             }
             if d < 0.025 {
                 return [255.0, 245.0, 230.0];
             }
-            let decay = (1.0 - d / 0.4).powi(2) * (0.55 + 0.45 * hash01(id, (secs * 12.0) as u32, 5));
+            let decay = (1.0 - d / trail).powi(2) * (0.55 + 0.45 * hash01(id, (secs * 12.0) as u32, 5));
             scale(col(gf / nf + secs * 0.03), decay)
         }
         ScenarioKind::Twinkle => {
@@ -2470,7 +2697,7 @@ fn scenario_color(
             let period = 2.5 / spd;
             let x = secs / period + hash01(id, 1, 5);
             let cycle = x.floor() as u32;
-            if hash01(id, cycle, 6) > 0.35 {
+            if hash01(id, cycle, 6) > 0.35 * dn {
                 return [0.0; 3];
             }
             let b = (x.fract() * PI).sin().powi(2);
@@ -2486,38 +2713,40 @@ fn scenario_color(
             // Aller-retour, décalé d'un groupe à l'autre.
             let x = (t * 0.5 + gf * 0.12).rem_euclid(2.0);
             let pos = if x > 1.0 { 2.0 - x } else { x };
-            let b = (-((u - pos) / 0.06).powi(2)).exp();
+            let b = (-((u - pos) / (0.06 * sz)).powi(2)).exp();
             scale(pal, b)
         }
         ScenarioKind::TheaterChase => {
             // Une LED sur trois, qui avance de une à chaque quart de temps.
             let step = (t * 4.0).floor() as i64;
-            if (idx as i64 + step).rem_euclid(3) == 0 { col(gf / nf + t * 0.02) } else { [0.0; 3] }
+            let gap = ((3.0 * sz).round() as i64).max(2);
+            if (idx as i64 + step).rem_euclid(gap) == 0 { col(gf / nf + t * 0.02) } else { [0.0; 3] }
         }
         ScenarioKind::Ripple => {
             // Une onde par groupe et par paire de temps, depuis un point au hasard.
             let cycle = (t / 2.0).floor() as u32;
             let age = (t / 2.0).fract();
             let centre = hash01(g as u32, cycle, 4);
-            let ring = ((u - centre).abs() - age * 0.8) / 0.045;
+            let ring = ((u - centre).abs() - age * 0.8) / (0.045 * sz);
             let b = (-ring * ring).exp() * (1.0 - age);
             scale(col(hash01(g as u32, cycle, 8)), b)
         }
         ScenarioKind::Plasma => {
             let s = secs * spd;
-            let v = (u * 6.0 + s).sin() + (gf * 1.3 + s * 0.7).sin() + ((u + gf * 0.2) * 4.0 - s * 1.3).sin();
+            let v = (u * 6.0 / sz + s).sin() + (gf * 1.3 / sz + s * 0.7).sin() + ((u + gf * 0.2) * 4.0 / sz - s * 1.3).sin();
             col(v / 6.0 + 0.5)
         }
-        ScenarioKind::Gradient => col(u * 0.7 + gf / nf * 0.3 - t * 0.1),
+        ScenarioKind::Gradient => col((u * 0.7 + gf / nf * 0.3) / sz - t * 0.1),
         ScenarioKind::Bounce => {
             // Trois balles par groupe, chacune à sa cadence ; `u` est la hauteur.
             let mut best = [0.0f32; 3];
-            for k in 0..3u32 {
+            let balls = count(3.0);
+            for k in 0..balls {
                 let period = (1.1 + 0.35 * k as f32) / spd;
                 let ph = (secs / period + hash01(g as u32, k, 2)).fract();
                 let h = 4.0 * ph * (1.0 - ph);
-                let b = (-((u - h) / 0.035).powi(2)).exp();
-                let c = scale(col(k as f32 / 3.0 + gf * 0.1), b);
+                let b = (-((u - h) / (0.035 * sz)).powi(2)).exp();
+                let c = scale(col(k as f32 / balls as f32 + gf * 0.1), b);
                 for i in 0..3 {
                     best[i] = best[i].max(c[i]);
                 }
@@ -2527,11 +2756,12 @@ fn scenario_color(
         ScenarioKind::Rain => {
             // Gouttes qui tombent, avec une courte traîne au-dessus.
             let mut best = 0.0f32;
-            for k in 0..3u32 {
+            let len = 0.15 * sz;
+            for k in 0..count(3.0) {
                 let pos = 1.0 - (secs * 0.6 * spd + hash01(g as u32, k, 3)).fract() * 1.2;
                 let d = u - pos;
-                if (0.0..0.15).contains(&d) {
-                    best = best.max((1.0 - d / 0.15).powi(2));
+                if (0.0..len).contains(&d) {
+                    best = best.max((1.0 - d / len).powi(2));
                 }
             }
             let c = if auto { [70.0, 150.0, 255.0] } else { pal };
@@ -2541,19 +2771,38 @@ fn scenario_color(
             // De temps en temps, un groupe s'éclaire en quelques coups rapides.
             let slot = (secs * 1.5 * spd).floor() as u32;
             let inside = (secs * 1.5 * spd).fract();
-            if hash01(g as u32, slot, 9) > 0.3 || inside > 0.35 {
+            if hash01(g as u32, slot, 9) > 0.3 * dn || inside > 0.35 {
                 return [0.0; 3];
             }
             let strike = hash01(g as u32, (secs * 25.0) as u32, 10) < 0.55;
             if strike { if auto { [210.0, 220.0, 255.0] } else { pal } } else { [0.0; 3] }
         }
         ScenarioKind::Strobe => {
-            if t.fract() < 0.1 { if auto { [255.0; 3] } else { pal } } else { [0.0; 3] }
+            if t.fract() < (0.1 * sz).min(0.9) { if auto { [255.0; 3] } else { pal } } else { [0.0; 3] }
         }
         ScenarioKind::Pulse => {
             // Sans son, le tempo donne la pulsation.
             let lv = level.max((-(t.fract()) * 5.0).exp() * 0.9);
             scale(col(gf / nf + secs * 0.05 + lv * 0.2), lv.powf(0.8))
+        }
+        ScenarioKind::Stars => {
+            // Sept étoiles sur dix allumées ; peu de très brillantes, beaucoup de discrètes.
+            if hash01(id, 3, 31) > 0.7 * dn {
+                return [0.0; 3];
+            }
+            let mag = 0.12 + 0.88 * hash01(id, 4, 31).powi(3);
+            let twinkle = 0.55 + 0.45 * smooth(id ^ 0x5EED, secs * spd * (0.6 + 1.8 * hash01(id, 5, 31)));
+            let tint = hash01(id, 6, 31);
+            let c = if !auto {
+                palette.at(tint)
+            } else if tint < 0.25 {
+                [255.0, 214.0, 170.0]
+            } else if tint > 0.8 {
+                [190.0, 215.0, 255.0]
+            } else {
+                [255.0, 250.0, 240.0]
+            };
+            scale(c, mag * twinkle)
         }
     }
 }
@@ -3187,9 +3436,11 @@ pub fn colors(
     // Scénarios : rang du groupe de chaque élément.
     let (slots, n_groups) = scenario_slots(setup);
     let group_of: Vec<Option<usize>> = slots.into_iter().map(Some).collect();
+    let inner = inner_slots(setup);
     let sc = &setup.scenario;
-    let t_sc = if sc.sync { music.beat } else { time * 2.0 } * sc.speed;
-    // Enchaînement : un scénario tiré au hasard par tranche de temps, avec un fondu d'une seconde.
+    // Temps des scénarios, avant la vitesse propre à chaque effet.
+    let t_base = if sc.sync { music.beat } else { time * 2.0 };
+    // Enchaînement : un scénario tiré au hasard par tranche de temps, avec un fondu.
     let (kind, fade) = if sc.chain {
         let secs = sc.chain_secs.max(3.0);
         let block = (time / secs).floor() as u32;
@@ -3197,7 +3448,7 @@ pub fn colors(
         let pool: Vec<ScenarioKind> = ScenarioKind::ALL.into_iter().filter(|k| !k.harsh()).collect();
         let k = pool[(hash01(block, 3, 9) * pool.len() as f32) as usize % pool.len()];
         let tin = time - block as f32 * secs;
-        (k, tin.min(secs - tin).min(1.0).max(0.0))
+        (k, (tin.min(secs - tin) / sc.chain_fade.max(0.01)).clamp(0.0, 1.0))
     } else {
         (sc.kind, 1.0)
     };
@@ -3209,11 +3460,16 @@ pub fn colors(
             hi[k] = hi[k].max(l.pos[k]);
         }
     }
-    let sweep = |l: &Led, k: usize| {
+    // Moitié repliée sur l'autre (miroir) : 0 aux deux bords, 1 au milieu.
+    let fold = |x: f32| 1.0 - (2.0 * x - 1.0).abs();
+    let sweep = |l: &Led, k: usize, tn: &Tune| {
         let span = (hi[k] - lo[k]).max(0.05);
-        let x = (l.pos[k] - lo[k]) / span;
-        let front = (time * 0.4).rem_euclid(1.3) - 0.15;
-        let d = ((x - front) / 0.08).abs();
+        let mut x = (l.pos[k] - lo[k]) / span;
+        if (k == 0 && tn.mirror.x) || (k == 1 && tn.mirror.y) {
+            x = fold(x);
+        }
+        let front = (time * 0.4 * tn.speed).rem_euclid(1.3) - 0.15;
+        let d = ((x - front) / (0.08 * tn.size.clamp(0.1, 8.0))).abs();
         let a = (1.0 - d).max(0.0);
         [a * 255.0, a * 255.0, a * 255.0]
     };
@@ -3229,36 +3485,60 @@ pub fn colors(
         .map(|l| {
             let fx = effect_of.get(l.fixture).copied().flatten();
             let source = fx.map_or(setup.source, |e| e.source);
+            // Réglages de l'effet : ceux du groupe s'il a le sien, sinon ceux de l'effet général.
+            let tn = fx.map_or(&sc.tune, |e| &e.tune);
+            let mir = tn.mirror;
+            // Place dans l'image, repliée par les miroirs gauche ↔ droite et haut ↔ bas.
+            let uv = [if mir.x { fold(l.uv[0]) * 0.5 } else { l.uv[0] }, if mir.y { fold(l.uv[1]) * 0.5 } else { l.uv[1] }];
+            // Rang le long du bandeau : sens inversé, puis miroir autour du milieu.
+            let len = setup.fixtures.get(l.fixture).map_or(1, Fixture::led_count).max(1);
+            let mut index = l.index.min(len - 1);
+            if tn.reverse {
+                index = len - 1 - index;
+            }
+            let mut u = if len > 1 { index as f32 / (len - 1) as f32 } else { 0.5 };
+            let mut span = len;
+            if mir.strip {
+                // Calculé depuis le rang replié : les deux moitiés donnent exactement la même valeur.
+                index = index.min(len - 1 - index);
+                u = if len > 1 { (index as f32 * 2.0 / (len - 1) as f32).min(1.0) } else { 0.5 };
+                span = len.div_ceil(2);
+            }
             let c = match source {
-                Source::Video => video.sample(fx.and_then(|e| e.output).unwrap_or(video.main), l.uv),
+                Source::Video => video.sample(fx.and_then(|e| e.output).unwrap_or(video.main), uv),
                 Source::VideoAverage => video.average(fx.and_then(|e| e.output).unwrap_or(video.main)),
                 Source::Scenario => match group_of.get(l.fixture).copied().flatten() {
                     Some(g) => {
-                        let len = setup.fixtures.get(l.fixture).map_or(1, Fixture::led_count);
-                        let u = if len > 1 { l.index as f32 / (len - 1) as f32 } else { 0.5 };
-                        let id = (l.fixture as u32) << 16 | l.index as u32;
+                        // Effet propre à un groupe : il se joue entre les bandeaux du groupe.
+                        let (g, n_groups) = match (fx, inner.get(l.fixture)) {
+                            (Some(_), Some(&slot)) => slot,
+                            _ => (g, n_groups),
+                        };
+                        // Miroir entre les groupes : le premier joue avec le dernier.
+                        let (g, n) = if mir.groups { (g.min(n_groups.saturating_sub(1 + g)), n_groups.div_ceil(2)) } else { (g, n_groups) };
+                        let id = (l.fixture as u32) << 16 | index as u32;
                         // Un groupe qui a son scénario ne suit pas l'enchaînement général.
                         let (k, f) = fx.map_or((kind, fade), |e| (e.scenario, 1.0));
                         // Palette du groupe, sinon celle de l'effet général.
                         let p = fx.map(|e| e.palette).filter(|&p| p != Palette::Auto).unwrap_or(sc.palette);
-                        scenario_color(sc, k, p, g, n_groups, u, id, t_sc, time, music.level).map(|v| v * f)
+                        scenario_color(tn, k, p, g, n, u, id, t_base * tn.speed, time, music.level).map(|v| v * f)
                     }
                     None => [0.0; 3],
                 },
                 Source::Solid => fx.map_or(setup.test_color, |e| e.color).map(f32::from),
-                Source::Rainbow => hue(l.uv[0] * 0.8 + l.uv[1] * 0.3 - time * 0.25),
+                Source::Rainbow => hue((uv[0] * 0.8 + uv[1] * 0.3) / tn.size.clamp(0.1, 8.0) - time * 0.25 * tn.speed),
                 Source::Chase => {
-                    let n = setup.fixtures.get(l.fixture).map_or(1, Fixture::led_count) as f32;
+                    let n = span as f32;
                     // Un tour en 3 s quelle que soit la longueur, avec une traîne.
-                    let head = (time / 3.0).rem_euclid(1.0) * n;
-                    let behind = (head - l.index as f32).rem_euclid(n);
-                    let a = if behind < 1.0 { 1.0 } else { (1.0 - behind / (n * 0.15).max(3.0)).max(0.0) * 0.6 };
+                    let head = (time * tn.speed / 3.0).rem_euclid(1.0) * n;
+                    let behind = (head - index as f32).rem_euclid(n);
+                    let a = if behind < 1.0 { 1.0 } else { (1.0 - behind / (n * 0.15 * tn.size.clamp(0.1, 8.0)).max(3.0)).max(0.0) * 0.6 };
                     let h = hue(l.fixture as f32 / n_fix as f32);
                     if behind < 1.0 { [255.0; 3] } else { h.map(|v| v * a) }
                 }
-                Source::SweepX => sweep(l, 0),
-                Source::SweepY => sweep(l, 1),
-                Source::SweepZ => sweep(l, 2),
+                Source::SweepX => sweep(l, 0, tn),
+                Source::SweepY => sweep(l, 1, tn),
+                Source::SweepZ => sweep(l, 2, tn),
                 Source::Identify => {
                     if l.index == 0 {
                         [255.0; 3]
@@ -3268,6 +3548,8 @@ pub fn colors(
                 }
                 Source::Off => [0.0; 3],
             };
+            // Couleurs décalées ou désaturées (pas le repérage, qui garde ses couleurs).
+            let c = if tn.recolors() && source != Source::Identify { tn.recolor(c, time) } else { c };
             // Élément qui clignote (repérage) : blanc / noir, les autres éteints.
             let c = match flash {
                 Some((f, t)) => {
@@ -3697,7 +3979,7 @@ mod tests {
                     for g in 0..4 {
                         for i in 0..30u32 {
                             let u = i as f32 / 29.0;
-                            let c = scenario_color(&sc, kind, palette, g, 4, u, (g as u32) << 16 | i, secs * 2.0, secs, 0.5);
+                            let c = scenario_color(&sc.tune, kind, palette, g, 4, u, (g as u32) << 16 | i, secs * 2.0, secs, 0.5);
                             assert!(c.iter().all(|v| v.is_finite() && (-0.01..=255.01).contains(v)), "{} / {} : {c:?}", kind.name(), palette.name());
                             lit |= c.iter().any(|&v| v > 20.0);
                         }
@@ -3780,6 +4062,102 @@ mod tests {
         assert_eq!((other.kind, other.group, other.count), (FixtureKind::Strip, 2, 99));
         assert_eq!(other.pos, [4.5, 0.0, 5.0]);
         assert_eq!(other.name, "B");
+    }
+
+    #[test]
+    fn strip_mirror_is_symmetric_and_reverse_flips() {
+        let mut s = LedSetup::default();
+        s.fixtures.push(Fixture { count: 41, ..Fixture::new(FixtureKind::Column, 1, "C".into()) });
+        s.source = Source::Scenario;
+        s.scenario.sync = false;
+        let leds = s.leds();
+        let play = |s: &LedSetup, kind| {
+            let mut s = s.clone();
+            s.scenario.kind = kind;
+            colors(&s, &leds, &VideoIn::default(), 1.3, 1.0, None, Music::default())
+        };
+        // Sans miroir, le feu n'est pas symétrique ; avec, les deux moitiés se répondent.
+        let plain = play(&s, ScenarioKind::Fire);
+        assert!((0..20).any(|i| plain[i] != plain[40 - i]));
+        // Sens inversé : la même image, depuis l'autre bout (effet sans hasard par LED).
+        let wave = play(&s, ScenarioKind::Gradient);
+        s.scenario.tune.reverse = true;
+        let back = play(&s, ScenarioKind::Gradient);
+        assert!((0..41).all(|i| wave[i] == back[40 - i]) && wave != back);
+        s.scenario.tune.reverse = false;
+        s.scenario.tune.mirror.strip = true;
+        for kind in ScenarioKind::ALL {
+            let c = play(&s, kind);
+            assert!((0..20).all(|i| c[i] == c[40 - i]), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn old_scenario_settings_still_load() {
+        // `speed` et `comets` étaient à plat dans le scénario : ils vont dans ses réglages.
+        let sc: ScenarioSettings = serde_json::from_str(r#"{"kind":"Comets","speed":2.5,"sync":false,"comets":7,"palette":"Fire"}"#).unwrap();
+        assert_eq!((sc.kind, sc.tune.speed, sc.tune.comets, sc.palette), (ScenarioKind::Comets, 2.5, 7, Palette::Fire));
+        assert_eq!((sc.tune.size, sc.tune.saturation, sc.chain_fade), (1.0, 1.0, 1.0));
+        let back: ScenarioSettings = serde_json::from_str(&serde_json::to_string(&sc).unwrap()).unwrap();
+        assert_eq!(back, sc);
+    }
+
+    #[test]
+    fn session_ron_loads_old_and_new_scenarios() {
+        // La session de l'app est en RON : ancien scénario (vitesse à plat), puis aller-retour.
+        let old: LedSetup = ron::from_str(
+            "(source:Scenario,scenario:(kind:Stars,speed:2.0,comets:7),groups:[(id:2,name:\"P\",effect:Some((source:Scenario,scenario:Comets)))],\
+             fixtures:[(id:3,name:\"Ciel\",kind:Sky,pos:(0.0,2.6,4.5),count:400,size:(5.6,8.6),group:2)])",
+        )
+        .unwrap();
+        assert_eq!((old.scenario.kind, old.scenario.tune.speed, old.scenario.tune.comets), (ScenarioKind::Stars, 2.0, 7));
+        let mut s = old.clone();
+        s.scenario.tune.mirror.strip = true;
+        s.groups[0].effect.as_mut().unwrap().tune.size = 2.0;
+        let back: LedSetup = ron::from_str(&ron::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn group_effect_plays_between_its_strips() {
+        // Quatre colonnes dans un groupe qui a sa vague : elle passe de l'une à l'autre.
+        let mut s = LedSetup::default();
+        for id in 1..=4 {
+            s.fixtures.push(Fixture { group: 1, count: 5, ..Fixture::new(FixtureKind::Column, id, format!("C{id}")) });
+        }
+        let effect = GroupEffect { source: Source::Scenario, scenario: ScenarioKind::Wave, ..GroupEffect::default() };
+        s.groups.push(LedGroup { id: 1, name: "G".into(), effect: Some(effect) });
+        s.scenario.sync = false;
+        let c = colors(&s, &s.leds(), &VideoIn::default(), 0.7, 1.0, None, Music::default());
+        let per_strip: std::collections::HashSet<[u8; 3]> = c.chunks(5).map(|k| k[0]).collect();
+        assert_eq!(per_strip.len(), 4, "{per_strip:?}");
+        assert_eq!(inner_slots(&s), vec![(0, 4), (1, 4), (2, 4), (3, 4)]);
+    }
+
+    #[test]
+    fn hue_shift_keeps_white_and_turns_colors() {
+        let t = Tune { hue: 1.0 / 3.0, ..Tune::default() };
+        let w = t.recolor([200.0; 3], 0.0);
+        assert!(w.iter().all(|v| (v - 200.0).abs() < 0.5));
+        // Un tiers de tour : le rouge devient vert.
+        let g = t.recolor([255.0, 0.0, 0.0], 0.0);
+        assert!(g[1] > 250.0 && g[0] < 5.0 && g[2] < 5.0, "{g:?}");
+    }
+
+    #[test]
+    fn starry_sky_fills_its_ceiling() {
+        let f = Fixture { pos: [0.0, 2.6, 3.0], size: [4.0, 6.0], count: 300, ..Fixture::new(FixtureKind::Sky, 3, "Ciel".into()) };
+        let p = f.positions();
+        assert_eq!(p.len(), 300);
+        assert!(p.iter().all(|q| q[0].abs() <= 2.0 && (q[1] - 2.6).abs() < 1e-4 && (0.0..=6.0).contains(&q[2])));
+        // Étoiles partout (les quatre quarts du plafond), et toujours au même endroit.
+        for (sx, sz) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            assert!(p.iter().filter(|q| q[0] * sx > 0.0 && (q[2] - 3.0) * sz > 0.0).count() > 40);
+        }
+        assert_eq!(p, f.positions());
+        // Fil d'une étoile à la suivante : bien plus court qu'au hasard.
+        let wire: f32 = p.windows(2).map(|w| dist(w[0], w[1])).sum();
+        assert!(wire < 300.0 * 0.8, "{wire}");
     }
 
     #[test]

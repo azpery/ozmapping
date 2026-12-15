@@ -2623,6 +2623,7 @@ dependencies = [
  "qrcode",
  "rcgen",
  "rfd",
+ "ron",
  "rustls",
  "serde",
  "serde_json",

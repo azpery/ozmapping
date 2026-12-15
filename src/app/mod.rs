@@ -168,7 +168,7 @@ impl RightTab {
                 (ic::SHAPES, "Masque"),
             ],
             RightTab::Rhythm => &[(ic::WAVES, "Source"), (ic::SPARKLE, "Réaction")],
-            RightTab::Leds => &[(ic::CUBE, "Scène"), (ic::LIGHTBULB, "Éléments LED"), (ic::WIFI_HIGH, "Contrôleurs"), (ic::PLAY, "Sortie")],
+            RightTab::Leds => &[(ic::CUBE, "Scène"), (ic::LIGHTBULB, "Éléments LED"), (ic::WIFI_HIGH, "Contrôleurs"), (ic::PLAY, "Sortie"), (ic::SPARKLE, "Effets"), (ic::WAVES, "Son"), (ic::STACK, "Groupes")],
             RightTab::Dmx => &[(ic::LIGHTNING, "Appareils"), (ic::WIFI_HIGH, "Sortie")],
             RightTab::Laser => &[(ic::PENCIL_SIMPLE, "ILDA (formes)"), (ic::SQUARES_FOUR, "DMX (motifs)")],
             RightTab::Camera => &[
@@ -198,6 +198,8 @@ impl RightTab {
         let n = self.sections().len();
         match self {
             RightTab::Visuals => [0, 8, 9].into_iter().chain(1..8).collect(),
+            // Les groupes de bandeaux, ajoutés en dernier, sont montrés avec l'installation.
+            RightTab::Leds => vec![0, 1, 2, 6, 3, 4, 5],
             _ => (0..n).collect(),
         }
     }

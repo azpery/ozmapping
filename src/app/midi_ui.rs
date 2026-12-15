@@ -403,7 +403,7 @@ impl OzApp {
             }
             Action::PresetFade => self.project.preset_secs = v * 3.0,
             Action::LedBrightness => self.project.leds.brightness = v,
-            Action::LedSpeed => self.project.leds.scenario.speed = 4f32.powf(2.0 * v - 1.0),
+            Action::LedSpeed => self.project.leds.scenario.tune.speed = 4f32.powf(2.0 * v - 1.0),
             Action::LedFlash => self.project.leds.sound.flash = v,
             Action::LedFollow => self.project.leds.sound.follow = v,
             Action::LedHue => {

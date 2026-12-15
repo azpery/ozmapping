@@ -93,6 +93,8 @@ pub(super) struct LedRuntime {
     anchor: Option<usize>,
     /// Glisser-déposer en cours dans une liste (0 : bandeaux, 1 : groupes), rangs glissés.
     list_drag: Option<(u8, Vec<usize>)>,
+    /// Groupe de bandeaux (id) dont l'onglet Effets règle l'effet (aucun : l'effet général).
+    fx_target: Option<u32>,
     /// Ranger les éléments LED par nom à la fin de l'image (bouton, ou renommage avec le tri auto).
     sort_req: bool,
     /// « Intégrer un projet existant » : fenêtre de choix ouverte (projet lu, parties à importer).
@@ -175,6 +177,7 @@ impl Default for LedRuntime {
             marquee: None,
             anchor: None,
             list_drag: None,
+            fx_target: None,
             sort_req: false,
             import: None,
             import_req: false,
@@ -724,6 +727,10 @@ impl OzApp {
             let width = if f.kind == FixtureKind::Column { if sel { 5.0 } else { 3.0 } } else if sel { 3.0 } else { 1.0 };
             let pts: Vec<[f32; 3]> = if f.kind == FixtureKind::Column {
                 vec![f.pos, [f.pos[0], f.pos[1] + f.size[0], f.pos[2]]]
+            } else if f.kind == FixtureKind::Sky {
+                // Ciel étoilé : son cadre (le fil d'une étoile à l'autre brouillerait tout).
+                let c = f.sky_corners();
+                vec![c[0], c[1], c[2], c[3], c[0]]
             } else {
                 self.led.leds.iter().filter(|l| l.fixture == fi).map(|l| l.pos).collect()
             };
@@ -3208,6 +3215,9 @@ impl OzApp {
         sec.show(ui, 1, |ui| self.leds_install_ui(ui));
         sec.show(ui, 2, |ui| self.leds_controllers_ui(ui));
         sec.show(ui, 3, |ui| self.leds_output_ui(ui));
+        sec.show(ui, 4, |ui| self.leds_effects_ui(ui));
+        sec.show(ui, 5, |ui| self.leds_sound_ui(ui));
+        sec.show(ui, 6, |ui| self.leds_groups_ui(ui));
 
         self.push_confirm(ui.ctx());
     }
@@ -3868,7 +3878,11 @@ impl OzApp {
                     } else if let Some(c) = setup.controllers.first() {
                         f.controller = c.id;
                     }
-                    if let Some(c) = self.led.cursor3d {
+                    if kind == FixtureKind::Sky {
+                        // Le plafond de toute la salle, un peu en retrait des murs.
+                        f.size = [(setup.room[0] - 0.4).max(0.5), (setup.room[1] - 0.4).max(0.5)];
+                        f.pos = [0.0, f.pos[1], setup.room[1] / 2.0];
+                    } else if let Some(c) = self.led.cursor3d {
                         f.pos = c;
                     }
                     setup.fixtures.push(f);
@@ -3892,7 +3906,11 @@ impl OzApp {
         // Sélection multiple : actions sur tous les bandeaux choisis.
         self.led.multi.retain(|id| setup.fixtures.iter().any(|f| f.id == *id));
         if self.led.multi.len() > 1 {
-            multi_bar(ui, setup, &mut self.led.multi);
+            // Nouveau groupe de bandeaux : on y va (onglet Groupes), et l'onglet Effets est déjà sur lui.
+            if let Some(id) = multi_bar(ui, setup, &mut self.led.multi) {
+                self.led.fx_target = Some(id);
+                self.sub_tab[RightTab::Leds as usize] = 6;
+            }
         }
         sort_bar(ui, setup, &mut self.led.sort_req);
         // Liste des éléments (glisser la poignée pour changer l'ordre du fil).
@@ -4152,6 +4170,13 @@ impl OzApp {
                     ui.label("Tours");
                     ui.add(egui::DragValue::new(&mut f.turns).range(0.1..=100.0).speed(0.05));
                 }
+                FixtureKind::Sky => {
+                    ui.label("Largeur");
+                    ui.add(m(&mut f.size[0], 0.1));
+                    ui.label("Profondeur");
+                    ui.add(m(&mut f.size[1], 0.1));
+                    ui.label(egui::RichText::new(format!("{:.0} LEDs/m²", f.count as f32 / (f.size[0] * f.size[1]).max(0.01))).color(TEXT_WEAK));
+                }
                 FixtureKind::Path => {
                     let len = f.path_length();
                     ui.label(format!("{:.2} m · {} points", len, f.points.len()));
@@ -4160,6 +4185,13 @@ impl OzApp {
                     }
                 }
             });
+            if f.kind == FixtureKind::Sky {
+                ui.label(
+                    egui::RichText::new("Étoiles semées au hasard sur le plafond ; « Y » (position) règle sa hauteur. Effet conseillé : « Ciel étoilé » (onglet Effets).")
+                        .small()
+                        .color(TEXT_WEAK),
+                );
+            }
             if f.kind == FixtureKind::Path {
                 ui.horizontal_wrapped(|ui| {
                     let len = f.path_length();
@@ -4510,21 +4542,28 @@ impl OzApp {
         });
     }
 
+    /// Onglet Sortie : l'image suivie par les LEDs, la luminosité et la cadence d'envoi.
     fn leds_output_ui(&mut self, ui: &mut egui::Ui) {
         let out_names: Vec<String> = self.project.outputs.iter().map(|o| o.name.clone()).collect();
         let setup = &mut self.project.leds;
-        theme::section(ui, ic::PLAY, "Ce que montrent les LEDs");
-        ui.add_space(4.0);
-        theme::section(ui, ic::SPARKLE, "Effet général");
+        theme::section(ui, ic::SLIDERS_HORIZONTAL, "Envoi aux LEDs");
+        percent_slider(ui, &mut setup.brightness, "Luminosité");
+        fit_slider(ui, "Images/s", egui::Slider::new(&mut setup.fps, 5..=60));
         ui.label(
-            egui::RichText::new("Pour toutes les LEDs, sauf les groupes de bandeaux qui ont leur propre effet (plus bas). La réaction au son agit par-dessus.")
+            egui::RichText::new("Le blackout (B) éteint aussi les LEDs. Si vous coupez l'envoi, WLED reprend ses propres effets au bout de quelques secondes.")
                 .small()
                 .color(TEXT_WEAK),
         );
-        // Sortie suivie (image ou couleur de la vidéo), quand il y en a plusieurs.
+        ui.add_space(8.0);
+        theme::section(ui, ic::MONITOR, "Image suivie");
+        ui.label(
+            egui::RichText::new("Pour les effets « Image de la sortie » et « Couleur de la vidéo » (onglet Effets) : quelle sortie les LEDs suivent, et comment son image est posée sur elles.")
+                .small()
+                .color(TEXT_WEAK),
+        );
         if out_names.len() > 1 {
             ui.horizontal(|ui| {
-                ui.label(with_icon(ic::MONITOR, "Sortie suivie"));
+                ui.label("Sortie suivie");
                 let shown = out_names.get(setup.video_output).cloned().unwrap_or_default();
                 egui::ComboBox::from_id_salt("led_video_out_main").selected_text(shown).show_ui(ui, |ui| {
                     for (k, name) in out_names.iter().enumerate() {
@@ -4535,63 +4574,166 @@ impl OzApp {
             .response
             .on_hover_text("Sortie dont l'image (ou la couleur) est suivie par les LEDs ; chaque groupe peut en suivre une autre");
         }
-        for s in Source::ALL {
-            ui.radio_value(&mut setup.source, s, s.name());
-            if s == Source::Video && setup.source == Source::Video {
-                ui.indent("led_proj", |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Calée sur");
-                        let current = setup
-                            .image_on
-                            .and_then(|id| setup.surfaces.iter().find(|s| s.id == id))
-                            .map_or("l'installation des LEDs".to_owned(), |s| format!("l'écran « {} »", s.name));
-                        egui::ComboBox::from_id_salt("led_image_on").selected_text(current).show_ui(ui, |ui| {
-                            ui.selectable_value(&mut setup.image_on, None, "l'installation des LEDs");
-                            for s in setup.surfaces.iter().filter(|s| s.kind == leds::SurfaceKind::Screen) {
-                                ui.selectable_value(&mut setup.image_on, Some(s.id), format!("l'écran « {} »", s.name));
-                            }
-                        });
-                    });
-                    if setup.image_on.is_none() {
-                        ui.horizontal(|ui| {
-                            ui.label("Image vue");
-                            for p in Projection::ALL {
-                                ui.selectable_value(&mut setup.projection, p, p.name());
-                            }
-                        });
-                        ui.checkbox(&mut setup.stretch, "Étirer l'image sur toute l'installation");
+        ui.horizontal(|ui| {
+            ui.label("Image calée sur");
+            let current = setup
+                .image_on
+                .and_then(|id| setup.surfaces.iter().find(|s| s.id == id))
+                .map_or("l'installation des LEDs".to_owned(), |s| format!("l'écran « {} »", s.name));
+            egui::ComboBox::from_id_salt("led_image_on").selected_text(current).show_ui(ui, |ui| {
+                ui.selectable_value(&mut setup.image_on, None, "l'installation des LEDs");
+                for s in setup.surfaces.iter().filter(|s| s.kind == leds::SurfaceKind::Screen) {
+                    ui.selectable_value(&mut setup.image_on, Some(s.id), format!("l'écran « {} »", s.name));
+                }
+            });
+        });
+        if setup.image_on.is_none() {
+            ui.horizontal(|ui| {
+                ui.label("Image vue");
+                for p in Projection::ALL {
+                    ui.selectable_value(&mut setup.projection, p, p.name());
+                }
+            });
+            ui.checkbox(&mut setup.stretch, "Étirer l'image sur toute l'installation");
+        }
+        ui.label(
+            egui::RichText::new("Avec l'effet « Image de la sortie », les cercles sur l'aperçu de la sortie montrent où chaque LED prend sa couleur.")
+                .small()
+                .color(TEXT_WEAK),
+        );
+    }
+
+    /// Onglet Effets : l'effet (rangé par famille), ses couleurs, tous ses réglages et ses miroirs,
+    /// pour toutes les LEDs ou pour un groupe de bandeaux.
+    fn leds_effects_ui(&mut self, ui: &mut egui::Ui) {
+        let out_names: Vec<String> = self.project.outputs.iter().map(|o| o.name.clone()).collect();
+        let setup = &mut self.project.leds;
+        let mut goto = None;
+        // Cible : l'effet général, ou celui d'un groupe.
+        let target = self.led.fx_target.filter(|id| setup.groups.iter().any(|g| g.id == *id));
+        self.led.fx_target = target;
+        if !setup.groups.is_empty() {
+            family_title(ui, "Effet de");
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .selectable_label(target.is_none(), with_icon(ic::LIGHTBULB, "Toutes les LEDs"))
+                    .on_hover_text("L'effet général : pour toutes les LEDs, sauf les groupes qui ont leur propre effet")
+                    .clicked()
+                {
+                    self.led.fx_target = None;
+                }
+                for g in &setup.groups {
+                    let text = if g.effect.is_some() { with_icon(ic::SPARKLE, &g.name) } else { g.name.clone() };
+                    let hover = if g.effect.is_some() { "Ce groupe a son propre effet" } else { "Ce groupe suit l'effet général" };
+                    if ui.selectable_label(target == Some(g.id), text).on_hover_text(hover).clicked() {
+                        self.led.fx_target = Some(g.id);
                     }
-                    ui.label(
-                        egui::RichText::new("Les cercles sur l'aperçu de la sortie montrent où chaque LED prend sa couleur.")
-                            .small()
-                            .color(TEXT_WEAK),
-                    );
+                }
+            });
+            ui.add_space(4.0);
+        }
+        let Some(gid) = self.led.fx_target else {
+            // ---- Effet général.
+            if reset_button(ui, "Noir", "Éteint les LEDs (effet « Noir ») ; choisissez un effet pour les rallumer", setup.source != Source::Off) {
+                setup.source = Source::Off;
+                setup.scenario.chain = false;
+            }
+            let chain = setup.source == Source::Scenario && setup.scenario.chain;
+            if let Some((src, kind)) = effect_chips(ui, Some((setup.source, setup.scenario.kind)), chain, true) {
+                setup.source = src;
+                if let Some(k) = kind {
+                    setup.scenario.kind = k;
+                    setup.scenario.chain = false;
+                }
+            }
+            if chain {
+                ui.label(egui::RichText::new("Enchaînement au hasard en cours : cliquez un effet pour vous y arrêter.").small().color(ACCENT));
+            }
+            let (source, kind) = (setup.source, setup.scenario.kind);
+            if source == Source::Video && ui.small_button(with_icon(ic::MONITOR, "Caler l'image sur les LEDs…")).on_hover_text("Onglet Sortie : sortie suivie, vue, étirement").clicked() {
+                goto = Some(3);
+            }
+            let knobs = if chain { CHAIN_KNOBS } else { source.knobs(kind) };
+            tune_ui(ui, "general", source, knobs, &mut setup.test_color, &mut setup.scenario.palette, &mut setup.scenario.tune, "Automatique : les couleurs propres à chaque scénario");
+            if source == Source::Scenario {
+                let sc = &mut setup.scenario;
+                family_title(ui, "Tempo et enchaînement");
+                ui.checkbox(&mut sc.sync, "Sur le tempo (onglet Rythme)")
+                    .on_hover_text("Les battements, vagues et allumages suivent le tempo tapé ou détecté. Sinon : 120 BPM.");
+                ui.checkbox(&mut sc.chain, "Enchaîner les scénarios au hasard")
+                    .on_hover_text("Un scénario tiré au hasard à chaque fois (jamais le stroboscope ni les éclairs), avec un fondu");
+                ui.add_enabled_ui(sc.chain, |ui| {
+                    fit_slider(ui, "Durée d'un scénario", egui::Slider::new(&mut sc.chain_secs, 3.0..=600.0).logarithmic(true).suffix(" s"));
+                    fit_slider(ui, "Fondu", egui::Slider::new(&mut sc.chain_fade, 0.0..=10.0).suffix(" s"));
                 });
             }
-            if s == Source::Scenario && setup.source == Source::Scenario {
-                ui.indent("led_scenario", |ui| scenario_ui(ui, setup));
+            if let Some(n) = goto {
+                self.sub_tab[RightTab::Leds as usize] = n;
             }
-            if s == Source::Solid && setup.source == Source::Solid {
-                ui.indent("led_color", |ui| {
-                    ui.color_edit_button_srgb(&mut setup.test_color);
-                });
+            return;
+        };
+        // ---- Effet d'un groupe.
+        let Some(g) = setup.groups.iter_mut().find(|g| g.id == gid) else { return };
+        if reset_button(
+            ui,
+            "Suivre l'effet général",
+            "Retire l'effet propre à ce groupe : ses bandeaux rejouent l'effet de toutes les LEDs",
+            g.effect.is_some(),
+        ) {
+            g.effect = None;
+        }
+        if g.effect.is_none() {
+            ui.label(egui::RichText::new("Ce groupe suit l'effet général. Choisissez un effet ci-dessous pour lui en donner un à lui.").small().color(TEXT_WEAK));
+        }
+        let current = g.effect.as_ref().map(|e| (e.source, e.scenario));
+        if let Some((src, kind)) = effect_chips(ui, current, false, false) {
+            let e = g.effect.get_or_insert_with(leds::GroupEffect::default);
+            e.source = src;
+            if let Some(k) = kind {
+                e.scenario = k;
             }
         }
-        ui.add_space(6.0);
-        ui.add_space(6.0);
-        // Réaction au son : par-dessus n'importe quel effet.
+        let Some(e) = &mut g.effect else { return };
+        if matches!(e.source, Source::Video | Source::VideoAverage) && out_names.len() > 1 {
+            ui.horizontal(|ui| {
+                ui.label("Sortie suivie");
+                let shown = e.output.and_then(|k| out_names.get(k).cloned()).unwrap_or_else(|| "Celle de l'effet général".into());
+                egui::ComboBox::from_id_salt(("group_out", gid)).selected_text(shown).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut e.output, None, "Celle de l'effet général");
+                    for (k, name) in out_names.iter().enumerate() {
+                        ui.selectable_value(&mut e.output, Some(k), name);
+                    }
+                });
+            });
+        }
+        tune_ui(ui, ("group", gid), e.source, e.source.knobs(e.scenario), &mut e.color, &mut e.palette, &mut e.tune, "Automatique : la palette de l'effet général");
+        family_title(ui, "Ce groupe");
+        percent_slider(ui, &mut e.brightness, "Luminosité du groupe");
+        theme::toggle(ui, &mut e.sound, "Réagit au son").on_hover_text("Suit les réglages de l'onglet Son");
+    }
+
+    /// Onglet Son : la luminosité des LEDs suit le son, par-dessus n'importe quel effet.
+    fn leds_sound_ui(&mut self, ui: &mut egui::Ui) {
+        let setup = &mut self.project.leds;
         ui.horizontal(|ui| {
             theme::section(ui, ic::WAVES, "Réaction au son");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 theme::switch(ui, &mut setup.sound.on).on_hover_text(
-                    "ON : la luminosité de toutes les LEDs réagit au son (effet général, et les groupes dont « Son » est coché).\n\
+                    "ON : la luminosité des LEDs réagit au son, quel que soit l'effet.\n\
                      OFF : le son n'agit plus ; les réglages ci-dessous sont gardés.",
                 );
             });
         });
+        ui.label(
+            egui::RichText::new("La luminosité suit le son, par-dessus l'effet choisi dans l'onglet Effets. Le son vient de l'onglet Rythme (micro, carte son ; ou le tempo tapé avec T).")
+                .small()
+                .color(TEXT_WEAK),
+        );
+        ui.add_space(4.0);
         let pulse = &self.rhythm.pulse;
         let lv = if setup.sound.bass { pulse.bands[0].env } else { pulse.level }.clamp(0.0, 1.0);
         ui.add_enabled_ui(setup.sound.on, |ui| {
+            family_title(ui, "Ce que les LEDs écoutent");
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut setup.sound.bass, true, "Kick seul").on_hover_text(
                     "Les LEDs ne réagissent qu'aux coups de grosse caisse détectés (onglet Rythme) : \
@@ -4604,28 +4746,167 @@ impl OzApp {
                 ui.painter().rect_filled(r, 4.0, theme::WIDGET);
                 ui.painter().rect_filled(Rect::from_min_size(r.min, Vec2::new(r.width() * lv, r.height())), 4.0, ACCENT);
             });
+            family_title(ui, "Réaction");
             percent_slider(ui, &mut setup.sound.follow, "Suit le volume");
             percent_slider(ui, &mut setup.sound.flash, "Flash sur les temps");
+            // Groupes qui ont leur effet : chacun réagit, ou non.
+            if setup.groups.iter().any(|g| g.effect.is_some()) {
+                family_title(ui, "Groupes qui ont leur effet");
+                ui.horizontal_wrapped(|ui| {
+                    for g in &mut setup.groups {
+                        if let Some(e) = &mut g.effect {
+                            theme::toggle(ui, &mut e.sound, &g.name).on_hover_text("Ce groupe réagit au son");
+                        }
+                    }
+                });
+            }
         });
-        ui.label(
-            egui::RichText::new("Agit par-dessus l'effet général et les effets de groupe (la luminosité suit le son). Le son vient de l'onglet Rythme (micro, carte son ; ou le tempo tapé avec T).")
-                .small()
-                .color(TEXT_WEAK),
-        );
         if setup.sound.on && (setup.sound.follow > 0.0 || setup.sound.flash > 0.0) {
             ui.ctx().request_repaint();
         }
-        ui.add_space(6.0);
-        groups_ui(ui, setup, &mut self.led.list_drag, &out_names);
-        ui.add_space(6.0);
-        theme::section(ui, ic::SLIDERS_HORIZONTAL, "Réglages");
-        percent_slider(ui, &mut setup.brightness, "Luminosité");
-        fit_slider(ui, "Images/s", egui::Slider::new(&mut setup.fps, 5..=60));
-        ui.label(
-            egui::RichText::new("Le blackout (B) éteint aussi les LEDs. Si vous coupez l'envoi, WLED reprend ses propres effets au bout de quelques secondes.")
-                .small()
-                .color(TEXT_WEAK),
-        );
+    }
+
+    /// Onglet Groupes : groupes de bandeaux, dans l'ordre où les scénarios les animent.
+    fn leds_groups_ui(&mut self, ui: &mut egui::Ui) {
+        let mut edit = None;
+        groups_ui(ui, &mut self.project.leds, &mut self.led.list_drag, &mut edit);
+        if let Some(id) = edit {
+            self.led.fx_target = Some(id);
+            self.sub_tab[RightTab::Leds as usize] = 4;
+        }
+    }
+}
+
+/// Effets LED rangés par famille (un scénario, ou une autre source).
+type LedFx = (Source, Option<leds::ScenarioKind>);
+const fn sc(k: leds::ScenarioKind) -> LedFx {
+    (Source::Scenario, Some(k))
+}
+const LED_FAMILIES: [(&str, &[LedFx]); 6] = {
+    use leds::ScenarioKind as K;
+    [
+        ("Vidéo", &[(Source::Video, None), (Source::VideoAverage, None)]),
+        ("Ambiance", &[sc(K::Wave), sc(K::WaveColors), sc(K::Breathe), sc(K::Plasma), sc(K::Gradient), sc(K::Rainbow), sc(K::Fire), sc(K::Twinkle), sc(K::Stars)]),
+        ("Mouvement", &[sc(K::Sequence), sc(K::Comets), sc(K::Meteor), sc(K::Scanner), sc(K::TheaterChase), sc(K::Ripple), sc(K::Bounce), sc(K::Rain), sc(K::Sparkles)]),
+        ("Son et rythme", &[sc(K::HeartBeat), sc(K::Sound), sc(K::Pulse), sc(K::Strobe), sc(K::Lightning)]),
+        ("Simple", &[(Source::Solid, None), (Source::Rainbow, None), (Source::Off, None)]),
+        ("Repérage", &[(Source::Chase, None), (Source::SweepX, None), (Source::SweepY, None), (Source::SweepZ, None), (Source::Identify, None)]),
+    ]
+};
+
+/// Réglages montrés pendant l'enchaînement au hasard : ceux de tous les scénarios.
+const CHAIN_KNOBS: leds::Knobs = leds::Knobs {
+    speed: true,
+    size: Some("Taille du motif"),
+    density: Some("Quantité"),
+    comets: true,
+    palette: true,
+    along: true,
+    spatial: false,
+    groups: true,
+};
+
+/// Étiquettes des effets, par famille. Renvoie l'effet cliqué. `current` : l'effet en cours
+/// (aucun : le groupe suit l'effet général) ; `general` : avec les effets de repérage.
+fn effect_chips(ui: &mut egui::Ui, current: Option<(Source, leds::ScenarioKind)>, chain: bool, general: bool) -> Option<LedFx> {
+    let mut picked = None;
+    for (title, list) in LED_FAMILIES {
+        if title == "Repérage" && !general {
+            continue;
+        }
+        family_title(ui, title);
+        ui.horizontal_wrapped(|ui| {
+            for &(src, kind) in list {
+                let on = !chain && current.is_some_and(|(s, k)| s == src && kind.is_none_or(|kind| kind == k));
+                let name = kind.map_or(short_source(src), leds::ScenarioKind::name);
+                let harsh = kind.is_some_and(leds::ScenarioKind::harsh);
+                let text = if harsh { with_icon(ic::WARNING, name) } else { name.to_owned() };
+                let mut resp = ui.selectable_label(on, text);
+                if harsh {
+                    resp = resp.on_hover_text("Clignote fort : attention aux personnes sensibles à la lumière. Jamais tiré au hasard par l'enchaînement.");
+                }
+                if resp.clicked() {
+                    picked = Some((src, kind));
+                }
+            }
+        });
+    }
+    ui.add_space(4.0);
+    picked
+}
+
+/// Couleurs, réglages et miroirs d'un effet : seulement ceux qu'il utilise (`knobs`).
+#[allow(clippy::too_many_arguments)]
+fn tune_ui(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug + Copy,
+    source: Source,
+    knobs: leds::Knobs,
+    color: &mut [u8; 3],
+    palette: &mut leds::Palette,
+    tn: &mut leds::Tune,
+    auto_hint: &str,
+) {
+    if matches!(source, Source::Off | Source::Identify) {
+        return;
+    }
+    let d = leds::Tune::default();
+    family_title(ui, "Couleurs");
+    if source == Source::Solid {
+        ui.horizontal(|ui| {
+            ui.label("Couleur");
+            ui.color_edit_button_srgb(color);
+        });
+    }
+    if knobs.palette {
+        ui.horizontal(|ui| {
+            ui.label("Palette");
+            palette_combo(ui, (id, "palette"), palette, auto_hint);
+        });
+    }
+    fx_slider(ui, "Décalage des couleurs", &mut tn.hue, 0.0..=1.0, d.hue);
+    fx_slider(ui, "Rotation des couleurs /s", &mut tn.color_speed, -1.0..=1.0, d.color_speed);
+    fx_slider(ui, "Saturation", &mut tn.saturation, 0.0..=2.0, d.saturation);
+    if tn.color_speed != 0.0 {
+        ui.ctx().request_repaint();
+    }
+    if knobs.speed || knobs.size.is_some() || knobs.density.is_some() || knobs.comets || knobs.along {
+        family_title(ui, "Réglages");
+    }
+    if knobs.speed {
+        fx_slider(ui, "Vitesse", &mut tn.speed, 0.1..=4.0, d.speed);
+    }
+    if let Some(label) = knobs.size {
+        fx_slider(ui, label, &mut tn.size, 0.2..=4.0, d.size);
+    }
+    if let Some(label) = knobs.density {
+        fx_slider(ui, label, &mut tn.density, 0.0..=4.0, d.density);
+    }
+    if knobs.comets {
+        ui.horizontal(|ui| {
+            ui.label("Nombre de comètes");
+            ui.add(egui::DragValue::new(&mut tn.comets).range(1..=32));
+        });
+    }
+    if knobs.along {
+        ui.checkbox(&mut tn.reverse, "Sens inversé").on_hover_text("L'effet parcourt chaque bandeau depuis l'autre bout");
+    }
+    if knobs.along || knobs.groups || knobs.spatial {
+        family_title(ui, "Miroir");
+        ui.horizontal_wrapped(|ui| {
+            if knobs.along {
+                theme::toggle(ui, &mut tn.mirror.strip, "Le long des bandeaux")
+                    .on_hover_text("Chaque bandeau joue l'effet en symétrie autour de son milieu : les deux moitiés se répondent");
+            }
+            if knobs.groups {
+                theme::toggle(ui, &mut tn.mirror.groups, "Entre les groupes")
+                    .on_hover_text("Les groupes jouent en symétrie : le premier avec le dernier, le deuxième avec l'avant-dernier… jusqu'au milieu");
+            }
+            if knobs.spatial {
+                theme::toggle(ui, &mut tn.mirror.x, "Gauche ↔ droite").on_hover_text("La moitié droite de l'installation reflète la moitié gauche");
+                theme::toggle(ui, &mut tn.mirror.y, "Haut ↔ bas").on_hover_text("La moitié basse de l'installation reflète la moitié haute");
+            }
+        });
     }
 }
 
@@ -4751,7 +5032,9 @@ fn sort_bar(ui: &mut egui::Ui, setup: &mut LedSetup, sort_req: &mut bool) {
 }
 
 /// Barre d'actions sur plusieurs bandeaux choisis ensemble.
-fn multi_bar(ui: &mut egui::Ui, setup: &mut LedSetup, multi: &mut Vec<u32>) {
+/// Renvoie le groupe de bandeaux qui vient d'être créé, s'il y en a un.
+fn multi_bar(ui: &mut egui::Ui, setup: &mut LedSetup, multi: &mut Vec<u32>) -> Option<u32> {
+    let mut created = None;
     let ids = multi.clone();
     let picked = |f: &Fixture| ids.contains(&f.id);
     theme::card().show(ui, |ui| {
@@ -4798,6 +5081,7 @@ fn multi_bar(ui: &mut egui::Ui, setup: &mut LedSetup, multi: &mut Vec<u32>) {
                 for f in setup.fixtures.iter_mut().filter(|f| picked(f)) {
                     f.group = id;
                 }
+                created = Some(id);
             }
             if ui
                 .small_button(with_icon(ic::STACK, "Grouper dans la scène"))
@@ -4817,55 +5101,16 @@ fn multi_bar(ui: &mut egui::Ui, setup: &mut LedSetup, multi: &mut Vec<u32>) {
             }
         });
     });
-}
-
-/// Réglages du scénario et groupes de bandeaux (dans l'ordre d'animation).
-fn scenario_ui(ui: &mut egui::Ui, setup: &mut LedSetup) {
-    let sc = &mut setup.scenario;
-    ui.horizontal(|ui| {
-        ui.label("Scénario");
-        ui.add_enabled_ui(!sc.chain, |ui| {
-            egui::ComboBox::from_id_salt("led_scenario_kind").selected_text(sc.kind.name()).show_ui(ui, |ui| {
-                for k in leds::ScenarioKind::ALL {
-                    ui.selectable_value(&mut sc.kind, k, k.name());
-                }
-            });
-        });
-    });
-    if sc.kind.harsh() && !sc.chain {
-        ui.label(
-            egui::RichText::new(with_icon(ic::WARNING, "Clignote fort : attention aux personnes sensibles à la lumière. Jamais tiré au hasard par l'enchaînement."))
-                .small()
-                .color(WARN),
-        );
-    }
-    ui.horizontal(|ui| {
-        ui.label("Palette");
-        palette_combo(ui, "led_scenario_palette", &mut sc.palette, "Automatique : les couleurs propres à chaque scénario");
-    });
-    fit_slider(ui, "Vitesse", egui::Slider::new(&mut sc.speed, 0.1..=4.0).logarithmic(true).suffix("×"));
-    ui.checkbox(&mut sc.sync, "Sur le tempo (onglet Rythme)")
-        .on_hover_text("Les battements, vagues et allumages suivent le tempo tapé ou détecté. Sinon : 120 BPM.");
-    if sc.kind == leds::ScenarioKind::Comets && !sc.chain {
-        ui.horizontal(|ui| {
-            ui.label("Comètes");
-            ui.add(egui::DragValue::new(&mut sc.comets).range(1..=32));
-        });
-    }
-    ui.horizontal(|ui| {
-        ui.checkbox(&mut sc.chain, "Enchaîner au hasard, toutes les");
-        ui.add_enabled(sc.chain, egui::DragValue::new(&mut sc.chain_secs).range(3.0..=600.0).suffix(" s"));
-    });
-
+    created
 }
 
 /// Groupes de bandeaux : ordre d'animation des scénarios, et effet propre à chaque groupe.
-fn groups_ui(ui: &mut egui::Ui, setup: &mut LedSetup, drag: &mut Option<(u8, Vec<usize>)>, out_names: &[String]) {
+fn groups_ui(ui: &mut egui::Ui, setup: &mut LedSetup, drag: &mut Option<(u8, Vec<usize>)>, edit: &mut Option<u32>) {
     theme::section(ui, ic::STACK, "Groupes de bandeaux");
     ui.label(
         egui::RichText::new(
             "Les bandeaux d'un groupe s'allument ensemble ; les scénarios passent d'un groupe au suivant dans cet ordre. \
-             Chaque groupe peut avoir son propre effet, qui remplace l'effet général pour ses bandeaux ; sans effet propre, il suit l'effet général. \
+             Chaque groupe peut avoir son propre effet (bouton à droite de sa ligne), qui remplace l'effet général pour ses bandeaux. \
              Sans groupe, chaque bandeau est son propre groupe.",
         )
         .small()
@@ -4908,22 +5153,20 @@ fn groups_ui(ui: &mut egui::Ui, setup: &mut LedSetup, drag: &mut Option<(u8, Vec
             ui.label(egui::RichText::new(format!("{}", i + 1)).small().color(TEXT_WEAK));
             ui.add(egui::TextEdit::singleline(&mut g.name).desired_width(110.0));
             ui.label(egui::RichText::new(format!("{members} élém.")).small().color(TEXT_WEAK));
-            // Effet du groupe : l'effet général, ou le sien.
-            let shown = g.effect.as_ref().map_or("Effet général", |e| short_source(e.source));
-            egui::ComboBox::from_id_salt(("group_fx", g.id)).selected_text(shown).width(120.0).show_ui(ui, |ui| {
-                if ui.selectable_label(g.effect.is_none(), "Effet général").clicked() {
-                    g.effect = None;
-                }
-                for src in [Source::Video, Source::VideoAverage, Source::Scenario, Source::Solid, Source::Rainbow, Source::Off] {
-                    let on = g.effect.as_ref().is_some_and(|e| e.source == src);
-                    if ui.selectable_label(on, short_source(src)).clicked() {
-                        let e = g.effect.get_or_insert_with(leds::GroupEffect::default);
-                        e.source = src;
-                    }
-                }
-            })
-            .response
-            .on_hover_text("Ce groupe peut suivre l'effet général, ou en avoir un à lui");
+            // Effet du groupe : l'effet général, ou le sien (réglé dans l'onglet Effets).
+            let shown = match &g.effect {
+                // Nom court (« Comètes », sans la parenthèse) : la ligne garde ses boutons.
+                Some(e) if e.source == Source::Scenario => e.scenario.name().split(" (").next().unwrap_or_default(),
+                Some(e) => short_source(e.source),
+                None => "Effet général",
+            };
+            if ui
+                .small_button(with_icon(ic::SPARKLE, shown))
+                .on_hover_text("Choisir et régler l'effet de ce groupe (onglet Effets)")
+                .clicked()
+            {
+                *edit = Some(g.id);
+            }
             if i > 0 && ui.small_button(ic::CARET_UP).on_hover_text("Plus tôt").clicked() {
                 action = Some((i, -1));
             }
@@ -4935,37 +5178,6 @@ fn groups_ui(ui: &mut egui::Ui, setup: &mut LedSetup, drag: &mut Option<(u8, Vec
             }
         });
         rows.push(row.response.rect);
-        // Réglages de l'effet propre au groupe.
-        if let Some(e) = &mut g.effect {
-            ui.horizontal(|ui| {
-                ui.add_space(28.0);
-                if matches!(e.source, Source::Video | Source::VideoAverage) && out_names.len() > 1 {
-                    let shown = e.output.and_then(|k| out_names.get(k).cloned()).unwrap_or_else(|| "Sortie suivie".into());
-                    egui::ComboBox::from_id_salt(("group_out", g.id)).selected_text(shown).width(110.0).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut e.output, None, "Sortie suivie (générale)");
-                        for (k, name) in out_names.iter().enumerate() {
-                            ui.selectable_value(&mut e.output, Some(k), name);
-                        }
-                    });
-                }
-                match e.source {
-                    Source::Scenario => {
-                        egui::ComboBox::from_id_salt(("group_sc", g.id)).selected_text(e.scenario.name()).width(150.0).show_ui(ui, |ui| {
-                            for k in leds::ScenarioKind::ALL {
-                                ui.selectable_value(&mut e.scenario, k, k.name());
-                            }
-                        });
-                        palette_combo(ui, ("group_pal", g.id), &mut e.palette, "Automatique : la palette de l'effet général");
-                    }
-                    Source::Solid => {
-                        ui.color_edit_button_srgb(&mut e.color);
-                    }
-                    _ => {}
-                }
-                ui.add(egui::Slider::new(&mut e.brightness, 0.0..=1.0).show_value(false)).on_hover_text("Luminosité du groupe");
-                ui.checkbox(&mut e.sound, "Son").on_hover_text("Réagit au son (réglages « Réaction au son »)");
-            });
-        }
     }
     if let Some((1, items)) = drag.clone() {
         if let Some(at) = drop_slot(ui, &rows, &items) {

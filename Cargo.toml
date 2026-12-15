@@ -31,3 +31,7 @@ winresource = "0.1.34"
 [profile.release]
 # Binaire plus léger (sans symboles de débogage).
 strip = true
+
+[dev-dependencies]
+# La session de l'app est écrite en RON par eframe : les essais relisent ce format.
+ron = "0.12"
