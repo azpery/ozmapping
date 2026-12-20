@@ -45,6 +45,80 @@ impl Look {
     }
 }
 
+/// Cheveux dessinés sur le crâne. L'ordre (numéro envoyé au shader) ne doit pas changer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Hair {
+    #[default]
+    None,
+    Buzz,
+    Short,
+    Receding,
+    Mohawk,
+}
+
+impl Hair {
+    pub const ALL: [Hair; 5] = [Hair::None, Hair::Buzz, Hair::Short, Hair::Receding, Hair::Mohawk];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Hair::None => "Chauve",
+            Hair::Buzz => "Ras",
+            Hair::Short => "Courts",
+            Hair::Receding => "Dégarni",
+            Hair::Mohawk => "Crête",
+        }
+    }
+
+    /// Longueur des cheveux, en hauteurs de tête.
+    fn length(self) -> f32 {
+        match self {
+            Hair::None => 0.0,
+            Hair::Buzz => 0.012,
+            Hair::Short => 0.045,
+            Hair::Receding => 0.03,
+            Hair::Mohawk => 0.12,
+        }
+    }
+}
+
+/// Barbe. `Own` : celle de la photo (aucune sans photo). Les autres recouvrent la barbe de la
+/// photo de peau, puis dessinent la leur. L'ordre (numéro envoyé au shader) ne doit pas changer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Beard {
+    #[default]
+    Own,
+    Shaved,
+    Moustache,
+    Goatee,
+    Short,
+    Long,
+}
+
+impl Beard {
+    pub const ALL: [Beard; 6] = [Beard::Own, Beard::Shaved, Beard::Moustache, Beard::Goatee, Beard::Short, Beard::Long];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Beard::Own => "Celle de la photo",
+            Beard::Shaved => "Rasé",
+            Beard::Moustache => "Moustache",
+            Beard::Goatee => "Bouc",
+            Beard::Short => "Barbe courte",
+            Beard::Long => "Barbe longue",
+        }
+    }
+
+    fn length(self) -> f32 {
+        match self {
+            Beard::Own | Beard::Shaved => 0.0,
+            Beard::Moustache => 0.02,
+            Beard::Goatee => 0.035,
+            Beard::Short => 0.022,
+            Beard::Long => 0.1,
+        }
+    }
+}
+
 /// Réglages du visage d'un calque (enregistrés avec son générateur).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -91,39 +165,59 @@ pub struct FaceSettings {
     pub photo_zoom: f32,
     pub photo_rot: f32,
     pub photo_stretch: f32,
+    /// Hauteur de front gardée de la photo, au-dessus des yeux (plus haut : les cheveux).
+    pub photo_top: f32,
+    /// Contour : élargissement de la photo au bord des joues, allongement jusqu'au menton.
+    pub photo_wide: f32,
+    pub photo_chin: f32,
     /// Les yeux sont ceux de la photo (fixes, mais fidèles) plutôt que ceux du modèle (qui bougent).
     pub photo_eyes: bool,
+    /// Le portrait fourni avec l'application sert de photo tant qu'aucune autre n'est choisie.
+    /// Absent des anciens projets : ils gardent leur visage sans photo.
+    #[serde(default)]
+    pub portrait: bool,
+    pub hair: Hair,
+    pub beard: Beard,
 }
 
-/// Photo d'un visage à plaquer sur la tête : pixels RGBA, et teinte moyenne de la peau
-/// (pour accorder le reste de la tête). `key` identifie l'image.
+/// Le portrait fourni avec l'application, s'il était là à la construction (il n'est pas dans le
+/// dépôt, voir build.rs).
+#[cfg(oz_portrait)]
+const PORTRAIT: Option<&[u8]> = Some(include_bytes!("../assets/face/portrait.jpg"));
+#[cfg(not(oz_portrait))]
+const PORTRAIT: Option<&[u8]> = None;
+
+/// L'application a-t-elle un portrait fourni ?
+pub const HAS_PORTRAIT: bool = PORTRAIT.is_some();
+
+/// Photo d'un visage à plaquer sur la tête : pixels RGBA. `key` identifie l'image.
 #[derive(Clone, Debug)]
 pub struct FacePhoto {
     pub key: u64,
     pub width: u32,
     pub height: u32,
     pub data: std::sync::Arc<Vec<u8>>,
-    pub tone: [f32; 3],
 }
 
 impl FacePhoto {
+    /// Le portrait fourni avec l'application (décodé une seule fois).
+    pub fn portrait() -> Option<Self> {
+        static PHOTO: std::sync::OnceLock<Option<FacePhoto>> = std::sync::OnceLock::new();
+        PHOTO
+            .get_or_init(|| {
+                let image = image::load_from_memory(PORTRAIT?).ok()?.to_rgba8();
+                let (width, height) = image.dimensions();
+                Some(FacePhoto { key: 0x706f_7274_7261_6974 | 1, width, height, data: std::sync::Arc::new(image.into_raw()) })
+            })
+            .clone()
+    }
+
     /// Charge la photo (réduite à 1400 px de côté au plus).
     pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
         use std::hash::{Hash, Hasher};
         let image = crate::cutout::load_image(path)?;
         let image = if image.width().max(image.height()) > 1400 { image.thumbnail(1400, 1400) } else { image }.to_rgba8();
         let (width, height) = image.dimensions();
-        // Teinte de la peau : moyenne du centre de l'image, là où se trouve le visage.
-        let (mut sum, mut n) = ([0.0f64; 3], 0.0f64);
-        for y in (height * 2 / 5..height * 3 / 5).step_by(3) {
-            for x in (width * 2 / 5..width * 3 / 5).step_by(3) {
-                let p = image.get_pixel(x, y);
-                for k in 0..3 {
-                    sum[k] += p[k] as f64 / 255.0;
-                }
-                n += 1.0;
-            }
-        }
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         path.hash(&mut hasher);
         Ok(Self {
@@ -131,13 +225,34 @@ impl FacePhoto {
             width,
             height,
             data: std::sync::Arc::new(image.into_raw()),
-            tone: sum.map(|s| (s / n.max(1.0)) as f32),
         })
     }
 }
 
 impl Default for FaceSettings {
+    /// Le portrait fourni, visage seul, au naturel, calé sur la tête.
     fn default() -> Self {
+        Self {
+            age: 24.0,
+            weight: 0.25,
+            eyes: 0.5,
+            hair_color: 0.78,
+            makeup: 0.0,
+            look: Look::Natural,
+            photo_y: 0.045105934,
+            photo_zoom: 0.4346681,
+            photo_stretch: 1.07,
+            photo_wide: 0.005,
+            photo_chin: 0.032,
+            portrait: true,
+            ..Self::generic()
+        }
+    }
+}
+
+impl FaceSettings {
+    /// Visage sans photo (la voyante à projeter) : base des personnages tout prêts.
+    pub fn generic() -> Self {
         Self {
             age: 30.0,
             gender: 0.0,
@@ -163,17 +278,30 @@ impl Default for FaceSettings {
             photo_zoom: 0.4,
             photo_rot: 0.0,
             photo_stretch: 1.0,
+            photo_top: 0.26,
+            photo_wide: 0.0,
+            photo_chin: 0.0,
             photo_eyes: true,
+            portrait: false,
+            hair: Hair::None,
+            beard: Beard::Own,
         }
     }
 }
 
 /// Personnages tout prêts (ne changent ni la parole, ni les mouvements, ni le cadrage).
 pub fn characters() -> Vec<(&'static str, FaceSettings)> {
-    let d = FaceSettings::default();
+    let d = FaceSettings::generic();
+    let me = FaceSettings::default();
     // Les personnages « au naturel » : couleurs réelles, sans maquillage.
     let n = FaceSettings { look: Look::Natural, makeup: 0.0, eyes: 0.0, hair_color: 0.7, ..d };
-    vec![
+    let all = vec![
+        ("Portrait", me),
+        ("Portrait chevelu", FaceSettings { hair: Hair::Short, ..me }),
+        ("Portrait rasé", FaceSettings { hair: Hair::Buzz, beard: Beard::Shaved, ..me }),
+        ("Moustachu", FaceSettings { hair: Hair::Receding, beard: Beard::Moustache, ..me }),
+        ("Bouc et crête", FaceSettings { hair: Hair::Mohawk, beard: Beard::Goatee, ..me }),
+        ("Barbu", FaceSettings { hair: Hair::Short, beard: Beard::Long, ..me }),
         ("Voyante", FaceSettings { smile: 0.2, brows: 0.2, ..d }),
         ("Vieille voyante", FaceSettings { age: 70.0, makeup: 0.6, brows: 0.3, ..d }),
         ("Jeune femme", FaceSettings { age: 24.0, weight: 0.25, eyes: 0.5, hair_color: 0.6, makeup: 0.3, ..n }),
@@ -184,13 +312,15 @@ pub fn characters() -> Vec<(&'static str, FaceSettings)> {
         ("Fantôme", FaceSettings { age: 60.0, gender: 0.8, weight: 0.0, look: Look::Ghost, aura: 1.0, smile: -0.4, brows: -0.5, ..n }),
         ("Statue", FaceSettings { age: 45.0, gender: 0.9, look: Look::Statue, smile: 0.0, ..n }),
         ("Hologramme", FaceSettings { gender: 0.2, look: Look::Hologram, aura: 0.5, ..n }),
-    ]
+    ];
+    // Sans portrait fourni, les personnages qui en ont besoin n'ont pas lieu d'être.
+    all.into_iter().filter(|(_, c)| HAS_PORTRAIT || !c.portrait).collect()
 }
 
 impl FaceSettings {
     /// Reprend le personnage `c` en gardant la parole et les mouvements réglés ici.
     pub fn with_character(&self, c: &FaceSettings) -> Self {
-        Self {
+        let kept = Self {
             talk: self.talk,
             articulation: self.articulation,
             follow_sound: self.follow_sound,
@@ -204,9 +334,23 @@ impl FaceSettings {
             photo_zoom: self.photo_zoom,
             photo_rot: self.photo_rot,
             photo_stretch: self.photo_stretch,
+            photo_top: self.photo_top,
+            photo_wide: self.photo_wide,
+            photo_chin: self.photo_chin,
             photo_eyes: self.photo_eyes,
             ..*c
+        };
+        // Le portrait fourni vient avec son propre calage.
+        if c.portrait {
+            Self { talk: kept.talk, articulation: kept.articulation, follow_sound: kept.follow_sound, motion: kept.motion, gaze: kept.gaze, expressive: kept.expressive, only: kept.only, ..*c }
+        } else {
+            kept
         }
+    }
+
+    /// Le portrait fourni sert de photo (s'il y en a un dans cette version de l'application).
+    pub fn uses_portrait(&self) -> bool {
+        self.portrait && HAS_PORTRAIT
     }
 
     pub fn same_character(&self, c: &FaceSettings) -> bool {
@@ -224,20 +368,28 @@ impl FaceSettings {
         }
     }
 
-    /// Cale la photo d'après trois points montrés dessus (coordonnées 0..1, y vers le bas) : les deux
-    /// yeux, dans n'importe quel ordre, et le milieu de la bouche. `marks` : repères du personnage
-    /// (demi-écart des yeux, hauteur des yeux, hauteur de la bouche), `aspect` : largeur / hauteur
-    /// de la photo.
-    pub fn fit_photo(&mut self, marks: [f32; 3], aspect: f32, eye_a: [f32; 2], eye_b: [f32; 2], mouth: [f32; 2]) {
+    /// Cale la photo d'après des points montrés dessus (coordonnées 0..1, y vers le bas) : les deux
+    /// yeux, dans n'importe quel ordre, la jointure des lèvres, puis le contour (`outline` : bas du
+    /// menton, bord d'une joue). `marks` : repères du personnage, `aspect` : largeur / hauteur de la photo.
+    pub fn fit_photo(
+        &mut self,
+        marks: &crate::face_mesh::Landmarks,
+        aspect: f32,
+        eye_a: [f32; 2],
+        eye_b: [f32; 2],
+        mouth: [f32; 2],
+        outline: Option<([f32; 2], [f32; 2])>,
+    ) {
+        let [half, eyes, lips, chin_y] = marks.marks;
         let (l, r) = if eye_a[0] <= eye_b[0] { (eye_a, eye_b) } else { (eye_b, eye_a) };
         let center = [(l[0] + r[0]) * 0.5, (l[1] + r[1]) * 0.5];
         // En hauteurs de photo, pour comparer les distances dans les deux sens.
         let (du, dv) = ((r[0] - l[0]) * aspect, r[1] - l[1]);
         let span = du.hypot(dv);
-        if span < 1e-4 || marks[0] < 1e-4 {
+        if span < 1e-4 || half < 1e-4 {
             return;
         }
-        let zoom = span / (2.0 * marks[0]);
+        let zoom = span / (2.0 * half);
         self.photo_x = center[0] - 0.5;
         self.photo_y = 0.5 - center[1];
         self.photo_zoom = zoom;
@@ -245,9 +397,40 @@ impl FaceSettings {
         // Distance des yeux à la bouche, perpendiculairement à la ligne des yeux.
         let (mu, mv) = ((mouth[0] - center[0]) * aspect, mouth[1] - center[1]);
         let drop = (mv * du - mu * dv) / span;
-        self.photo_stretch = (drop / ((marks[1] - marks[2]).max(1e-3) * zoom)).clamp(0.5, 1.8);
+        self.photo_stretch = (drop / ((eyes - lips).max(1e-3) * zoom)).clamp(0.5, 1.8);
+        (self.photo_wide, self.photo_chin) = (0.0, 0.0);
+        let Some((chin, side)) = outline else { return };
+        // Un point de la photo, ramené sur la tête (depuis le milieu des yeux), avant déformation.
+        let (sin, cos) = self.photo_rot.to_radians().sin_cos();
+        let stretch = self.photo_stretch;
+        let on_head = |p: [f32; 2]| {
+            let d = [(p[0] - center[0]) * aspect, -(p[1] - center[1]) / stretch];
+            [(d[0] * cos + d[1] * sin) / zoom, (-d[0] * sin + d[1] * cos) / zoom]
+        };
+        // Menton : la photo s'allonge (ou se tasse) sous la bouche, comme dans le shader.
+        let jaw = (lips - chin_y).max(1e-3);
+        self.photo_chin = (-on_head(chin)[1] - (eyes - chin_y)).clamp(-0.4 * jaw, 0.25);
+        // Joue : hauteur du point sur la tête (sous la bouche, il faut défaire l'allongement),
+        // puis écart entre le bord de la photo et celui de la tête à cette hauteur.
+        let side = on_head(side);
+        let below = -side[1] - (eyes - lips);
+        let y = if below > 0.0 {
+            let mut s = below;
+            for _ in 0..8 {
+                s = below - self.photo_chin * (s / jaw).powi(2);
+            }
+            lips - s
+        } else {
+            eyes + side[1]
+        };
+        let edge = marks.width_at(y);
+        let q = ((edge - half) / (FACE_HALF_WIDTH - half)).max(0.2);
+        self.photo_wide = ((side[0].abs() - edge) / (q * q)).clamp(-0.09, 0.25);
     }
 }
+
+/// Demi-largeur de visage qui sert d'échelle à l'élargissement de la photo (voir le shader).
+pub const FACE_HALF_WIDTH: f32 = 0.36;
 
 /// Ce que le shader reçoit pour une image.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -276,11 +459,13 @@ pub struct FaceDraw {
     pub wide_eyes: f32,
     pub makeup: f32,
     /// Photo plaquée : son identifiant (0 = aucune, rempli par l'application), sa présence, son
-    /// calage (x, y, taille, rotation en radians, étirement).
+    /// calage (x, y, taille, rotation en radians, étirement, hauteur de front gardée, élargissement, allongement du menton).
     pub photo: u64,
     pub photo_mix: f32,
-    pub photo_fit: [f32; 5],
+    pub photo_fit: [f32; 8],
     pub photo_eyes: bool,
+    /// Cheveux et barbe : coupe, longueur, barbe, longueur.
+    pub fur: [f32; 4],
     pub only: bool,
 }
 
@@ -451,6 +636,7 @@ impl Speaker {
 
         FaceDraw {
             photo_eyes: s.photo_eyes,
+            fur: [s.hair as i32 as f32, s.hair.length(), s.beard as i32 as f32, s.beard.length()],
             open: self.open.clamp(0.0, 1.0),
             wide: self.wide.clamp(-1.0, 1.0),
             smile: (s.smile + self.emote[0]).clamp(-1.0, 1.0),
@@ -459,7 +645,7 @@ impl Speaker {
             makeup: s.makeup.clamp(0.0, 1.0),
             photo: 0,
             photo_mix: s.photo_mix.clamp(0.0, 1.0),
-            photo_fit: [s.photo_x, s.photo_y, s.photo_zoom.max(0.02), s.photo_rot.to_radians(), s.photo_stretch.max(0.1)],
+            photo_fit: [s.photo_x, s.photo_y, s.photo_zoom.max(0.02), s.photo_rot.to_radians(), s.photo_stretch.max(0.1), s.photo_top, s.photo_wide, s.photo_chin],
             blink: lids.clamp(0.0, 1.0),
             gaze: self.gaze,
             look: s.look,
@@ -534,28 +720,64 @@ mod tests {
     }
 
     #[test]
-    fn three_clicks_place_the_photo() {
-        // Repères du personnage : yeux à ±0,15 et à la hauteur 0,05, bouche à -0,3.
-        let marks = [0.15, 0.05, -0.3];
+    fn old_faces_keep_their_look_and_new_ones_get_the_portrait() {
+        // Un visage enregistré avant le portrait : il n'en hérite pas.
+        let old: FaceSettings = ron::from_str("(age:70.0,look:Projection)").expect("ancien visage lisible");
+        assert!(!old.portrait && old.age == 70.0 && old.hair == Hair::None && old.beard == Beard::Own);
+        // Un visage neuf : le portrait, calé, et il se relit tel quel.
+        let new = FaceSettings::default();
+        assert!(new.portrait && FacePhoto::portrait().is_some() == HAS_PORTRAIT);
+        let back: FaceSettings = ron::from_str(&ron::to_string(&new).unwrap()).unwrap();
+        assert_eq!(back, new);
+        // Les personnages d'avant restent sans photo ; les portraits gardent leur calage.
+        let all = characters();
+        let voyante = all.iter().find(|(n, _)| *n == "Voyante").unwrap().1;
+        assert!(!voyante.portrait && voyante.look == Look::Projection);
+        if !HAS_PORTRAIT {
+            return;
+        }
+        let moved = FaceSettings { photo_zoom: 1.0, talk: 0.2, ..FaceSettings::generic() };
+        let barbu = moved.with_character(&all.iter().find(|(n, _)| *n == "Barbu").unwrap().1);
+        assert!(barbu.portrait && barbu.photo_zoom == new.photo_zoom && barbu.talk == 0.2 && barbu.beard == Beard::Long);
+    }
+
+    #[test]
+    fn clicks_place_the_photo() {
+        let marks = crate::face_mesh::landmarks(&FaceSettings::default().identity()).expect("tête lisible");
+        let [half, eyes, lips, chin] = marks.marks;
+        assert!(lips < eyes - 0.25 && chin < lips - 0.15, "{:?}", marks.marks);
         let aspect = 1.5;
         let mut s = FaceSettings::default();
-        // Les yeux sont donnés dans le désordre : celui de droite d'abord.
-        s.fit_photo(marks, aspect, [0.6, 0.4], [0.4, 0.4], [0.5, 0.75]);
         // Où tombe un point du visage dans la photo (même calcul que le shader).
         let place = |s: &FaceSettings, p: [f32; 2]| {
             let (sin, cos) = s.photo_rot.to_radians().sin_cos();
-            let d = [p[0], p[1] - marks[1]];
+            let mut d = [p[0], p[1] - eyes];
+            let q = (d[0].abs() - half).max(0.0) / (FACE_HALF_WIDTH - half);
+            d[0] += d[0].signum() * s.photo_wide * q * q;
+            let low = (lips - p[1]).max(0.0) / (lips - chin);
+            d[1] -= s.photo_chin * low * low;
             let d = [(d[0] * cos - d[1] * sin) * s.photo_zoom, (d[0] * sin + d[1] * cos) * s.photo_zoom];
             [0.5 + s.photo_x + d[0] / aspect, 0.5 - s.photo_y - d[1] * s.photo_stretch]
         };
-        for (model, photo) in [([-0.15, 0.05], [0.4, 0.4]), ([0.15, 0.05], [0.6, 0.4]), ([0.0, -0.3], [0.5, 0.75])] {
-            let got = place(&s, model);
-            assert!((got[0] - photo[0]).abs() < 1e-4 && (got[1] - photo[1]).abs() < 1e-4, "{model:?} : {got:?}");
-        }
+        let near = |got: [f32; 2], want: [f32; 2]| assert!((got[0] - want[0]).abs() < 2e-3 && (got[1] - want[1]).abs() < 2e-3, "{got:?} ≠ {want:?}");
+        // Les yeux sont donnés dans le désordre : celui de droite d'abord.
+        s.fit_photo(&marks, aspect, [0.6, 0.4], [0.4, 0.4], [0.5, 0.75], None);
+        near(place(&s, [-half, eyes]), [0.4, 0.4]);
+        near(place(&s, [half, eyes]), [0.6, 0.4]);
+        near(place(&s, [0.0, lips]), [0.5, 0.75]);
+        assert_eq!((s.photo_wide, s.photo_chin), (0.0, 0.0));
+        // Contour : un menton plus long et un visage plus large que ceux de la tête.
+        let (chin_at, cheek_at) = (place(&s, [0.0, chin]), place(&s, [marks.width_at(lips), lips]));
+        let (long, wide) = ([0.5, chin_at[1] + 0.04], [cheek_at[0] + 0.03, cheek_at[1]]);
+        s.fit_photo(&marks, aspect, [0.6, 0.4], [0.4, 0.4], [0.5, 0.75], Some((long, wide)));
+        assert!(s.photo_chin > 0.0 && s.photo_wide > 0.0, "{} {}", s.photo_chin, s.photo_wide);
+        near(place(&s, [0.0, chin]), long);
+        near(place(&s, [marks.width_at(lips), lips]), wide);
+        near(place(&s, [0.0, lips]), [0.5, 0.75]);
         // Photo penchée : la rotation suit la ligne des yeux.
-        s.fit_photo(marks, aspect, [0.4, 0.45], [0.6, 0.35], [0.55, 0.75]);
+        s.fit_photo(&marks, aspect, [0.4, 0.45], [0.6, 0.35], [0.55, 0.75], None);
         assert!(s.photo_rot > 10.0, "{}", s.photo_rot);
-        let eye = place(&s, [0.15, 0.05]);
+        let eye = place(&s, [half, eyes]);
         assert!((eye[0] - 0.6).abs() < 1e-3, "{eye:?}");
     }
 

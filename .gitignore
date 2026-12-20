@@ -3,3 +3,5 @@
 .DS_Store
 xcuserdata/
 *.xcuserstate
+# Portrait du visage : photo personnelle, gardée hors du dépôt (intégrée seulement si présente).
+assets/face/portrait.jpg

@@ -415,9 +415,15 @@ impl OzApp {
             let g = &cfg.generator;
             rt.face_draw = rt.speaker.step(&g.face, dt, g.speed, rhythm_on.then_some(pulse.level), &mut rand);
             // Photo plaquée : chargée quand le fichier choisi change.
-            if rt.face_photo.as_ref().map(|(p, _)| p) != cfg.face_photo.as_ref() {
-                rt.face_photo = cfg.face_photo.clone().map(|p| {
-                    let photo = crate::face::FacePhoto::load(&p).map_err(|e| eprintln!("photo du visage : {e:#}")).ok();
+            // Sans photo choisie, le portrait fourni (chemin vide) si le personnage le demande.
+            let wanted = cfg.face_photo.clone().or_else(|| g.face.uses_portrait().then(std::path::PathBuf::new));
+            if rt.face_photo.as_ref().map(|(p, _)| p) != wanted.as_ref() {
+                rt.face_photo = wanted.map(|p| {
+                    let photo = if p.as_os_str().is_empty() {
+                        crate::face::FacePhoto::portrait()
+                    } else {
+                        crate::face::FacePhoto::load(&p).map_err(|e| eprintln!("photo du visage : {e:#}")).ok()
+                    };
                     (p, photo)
                 });
             }

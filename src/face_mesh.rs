@@ -211,14 +211,45 @@ fn expression_weights(d: &FaceDraw) -> Vec<(&'static str, f32)> {
     ]
 }
 
-/// Repères du personnage `d` dans le repère de dessin : demi-écart des yeux, hauteur des yeux,
-/// hauteur de la bouche (pour caler une photo dessus).
-pub fn landmarks(d: &FaceDraw) -> Option<[f32; 3]> {
+/// Bas du menton vu de face : un peu sous le point du menton, là où la peau tourne vers le cou.
+const CHIN_EDGE: f32 = CHIN_Y - 0.015;
+
+/// Repères du personnage `d` dans le repère de dessin, pour caler une photo dessus.
+pub struct Landmarks {
+    /// Demi-écart des yeux, hauteur des yeux, de la jointure des lèvres, du bas du menton.
+    pub marks: [f32; 4],
+    /// Demi-largeur du visage vu de face (sans les oreilles), du menton (début) au front (fin).
+    widths: Vec<f32>,
+}
+
+impl Landmarks {
+    const LOW: f32 = -0.6;
+    const STEP: f32 = 0.02;
+
+    /// Demi-largeur du visage à la hauteur `y`.
+    pub fn width_at(&self, y: f32) -> f32 {
+        let i = ((y - Self::LOW) / Self::STEP).max(0.0) as usize;
+        self.widths[i.min(self.widths.len() - 1)]
+    }
+}
+
+pub fn landmarks(d: &FaceDraw) -> Option<Landmarks> {
     static POSER: std::sync::OnceLock<Option<std::sync::Mutex<Poser>>> = std::sync::OnceLock::new();
     let poser = POSER.get_or_init(|| Head::parse(HEAD).ok().map(|h| std::sync::Mutex::new(Poser::new(h))));
     let mut poser = poser.as_ref()?.lock().ok()?;
     poser.set_identity(d);
-    Some([poser.eye_centers[0][0].abs(), poser.eye_centers[0][1], poser.mouth[1]])
+    let mut widths = vec![0.0f32; 50];
+    for v in poser.head.verts.iter().filter(|v| v.mat <= 1) {
+        let p = poser.identity[v.pos as usize];
+        // Devant les oreilles seulement : de face, elles dépassent du contour du visage.
+        if p[2] > 0.02 && p[1] >= Landmarks::LOW {
+            let i = ((p[1] - Landmarks::LOW) / Landmarks::STEP) as usize;
+            if let Some(w) = widths.get_mut(i) {
+                *w = w.max(p[0].abs());
+            }
+        }
+    }
+    Some(Landmarks { marks: [poser.eye_centers[0][0].abs(), poser.eye_centers[0][1], poser.seam, CHIN_EDGE], widths })
 }
 
 /// Calcule les sommets de la tête pour une image.
@@ -233,6 +264,8 @@ struct Poser {
     /// Positions des dents, et leur centre (bouche fermée) : il situe la bouche pour le maquillage.
     teeth: Vec<u32>,
     mouth: [f32; 3],
+    /// Hauteur de la jointure des lèvres, bouche fermée.
+    seam: f32,
     posed: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
     /// Ombre des creux par position (1 = à découvert), et de quoi la calculer.
@@ -263,6 +296,7 @@ impl Poser {
             eye_centers: [[0.0; 3]; 2],
             teeth,
             mouth: [0.0; 3],
+            seam: 0.0,
             posed: vec![[0.0; 3]; n],
             normals: vec![[0.0; 3]; n],
             shade: vec![1.0; n],
@@ -311,6 +345,15 @@ impl Poser {
             }
         }
         self.mouth = sum.map(|s| s / self.teeth.len().max(1) as f32);
+        // Jointure des lèvres : sur la ligne médiane, le point le plus rentré entre les deux lèvres.
+        let (mouth, mut deepest) = (self.mouth[1], f32::MAX);
+        self.seam = mouth;
+        for v in head.verts.iter().filter(|v| v.mat == 0) {
+            let q = p[v.pos as usize];
+            if q[0].abs() < 0.012 && q[2] > 0.2 && q[1] > mouth - 0.05 && q[1] < mouth + 0.01 && q[2] < deepest {
+                (deepest, self.seam) = (q[2], q[1]);
+            }
+        }
         self.scale = scale;
         self.identity = p;
     }
@@ -418,18 +461,65 @@ layout(location = 4) in float a_shade;
 layout(location = 5) in vec2 a_rest;
 uniform mat3 u_rot;
 uniform vec3 u_view; // échelle en x, en y, hauteur du centre
+uniform vec4 u_makeup; // intensité, écart et hauteur des yeux, hauteur de la bouche
+uniform vec4 u_photo_shape; // élargissement, allongement du menton, hauteur des lèvres, du bas du menton
+uniform vec4 u_hair; // coupe, longueur des cheveux, barbe, longueur de la barbe
+uniform vec2 u_shell; // couche de poils en cours (0 = la peau, 1 = la pointe), 1 si c'en est une
+out vec2 v_fur;
 out vec3 v_pos;
 out vec3 v_normal;
 out vec3 v_head_normal;
 out vec2 v_uv;
 out float v_shade;
 out vec2 v_rest;
+out vec3 v_world;
 flat out int v_mat;
+
+// Longueur des cheveux ou de la barbe en ce point de la peau (0 = peau nue), et part de la zone
+// où pousse une barbe, quelle que soit la coupe choisie. `rest` : position au repos, `z` : profondeur.
+vec2 fur_at(vec2 rest, float z, vec3 hn) {
+    float ax = abs(rest.x);
+    float up = rest.y - u_makeup.z;
+    int cut = int(u_hair.x + 0.5), beard = int(u_hair.z + 0.5);
+    // Cheveux : la racine part du haut du front et descend vers la nuque en passant derrière l'oreille.
+    float back = smoothstep(0.3, -0.05, z);
+    float root = mix(0.29, -0.16, back);
+    if (cut == 3) root += (0.05 + 0.1 * smoothstep(0.04, 0.2, ax)) * (1.0 - back);
+    float hair = smoothstep(root, root + 0.05, up);
+    hair *= 1.0 - smoothstep(0.395, 0.41, ax) * step(up, 0.16);
+    if (cut == 4) hair *= smoothstep(0.1, 0.04, ax) * mix(0.4, 1.0, smoothstep(0.25, 0.5, up));
+    else hair *= mix(0.55, 1.0, smoothstep(0.15, 0.5, up));
+    // Barbe : moustache, bouc, joues et mâchoires ; jamais sur les lèvres.
+    float dy = rest.y - u_photo_shape.z;
+    float lips = smoothstep(0.95, 1.2, length(vec2(rest.x / 0.135, (dy + 0.012) / 0.045)));
+    float front = smoothstep(-0.06, 0.02, z) * smoothstep(u_photo_shape.w - 0.09, u_photo_shape.w - 0.03, rest.y) * smoothstep(-0.97, -0.75, hn.y);
+    float tache = smoothstep(0.19, 0.13, ax) * smoothstep(0.004, 0.016, dy + 0.1 * ax) * smoothstep(0.115, 0.08, dy + 0.3 * ax);
+    float goat = smoothstep(0.14, 0.09, ax) * smoothstep(-0.025, -0.05, dy);
+    float line = 0.035 + 0.45 * max(ax - 0.14, 0.0) + 0.32 * smoothstep(0.3, 0.37, ax);
+    float full = smoothstep(line, line - 0.035, dy) * (1.0 - smoothstep(0.395, 0.41, ax) * step(-0.2, dy));
+    float mouth = smoothstep(0.9, 1.15, length(vec2(rest.x / 0.09, (dy + 0.008) / 0.03)));
+    float high = 0.11 + 0.5 * max(ax - 0.1, 0.0) + 0.3 * smoothstep(0.3, 0.37, ax);
+    float cheeks = smoothstep(high, high - 0.04, dy) * (1.0 - smoothstep(0.395, 0.41, ax) * step(-0.2, dy));
+    float above = smoothstep(0.21, 0.15, ax) * smoothstep(0.0, 0.012, dy) * smoothstep(0.125, 0.095, dy);
+    float zone = max(max(above, goat), cheeks) * mouth * front;
+    float grown = beard == 2 ? tache : beard == 3 ? max(tache, goat) : beard >= 4 ? max(max(tache, goat), full) : 0.0;
+    grown *= lips * front;
+    // La barbe longue pousse surtout au menton.
+    if (beard == 5) grown *= mix(0.35, 1.0, smoothstep(u_photo_shape.z + 0.02, u_photo_shape.w + 0.05, rest.y));
+    return vec2(max(hair * u_hair.y, grown * u_hair.w), zone);
+}
+
 void main() {
+    // Cheveux et barbe : la peau est redessinée en couches, de plus en plus loin d'elle ; chaque
+    // couche ne garde que la section des brins. Ils retombent un peu en s'allongeant.
+    v_fur = a_mat < 0.5 ? fur_at(a_rest, a_pos.z, a_normal) : vec2(0.0);
+    vec3 at = a_pos;
+    if (u_shell.y > 0.5) at += (a_normal + vec3(0.0, -0.9, -0.25) * u_shell.x) * v_fur.x * u_shell.x;
     // La tête tourne autour de la base du cou ; caméra lointaine (peu de perspective).
     vec3 pivot = vec3(0.0, -0.5, -0.05);
-    vec3 w = u_rot * (a_pos - pivot) + pivot;
+    vec3 w = u_rot * (at - pivot) + pivot;
     v_pos = a_pos;
+    v_world = w;
     v_normal = u_rot * a_normal;
     v_head_normal = a_normal;
     v_uv = a_uv;
@@ -443,6 +533,29 @@ void main() {
 }
 "#;
 
+/// Passe d'ombre : la tête vue depuis la lumière principale (profondeur seule).
+const SHADOW_VERTEX_SHADER: &str = r#"#version 330
+layout(location = 0) in vec3 a_pos;
+uniform mat3 u_rot;
+void main() {
+    vec3 pivot = vec3(0.0, -0.5, -0.05);
+    vec3 w = u_rot * (a_pos - pivot) + pivot;
+    vec3 l = normalize(vec3(-0.5, 0.6, 0.65));
+    vec3 r = normalize(cross(vec3(0.0, 1.0, 0.0), l));
+    gl_Position = vec4(vec3(dot(w, r), dot(w, cross(l, r)), -dot(w, l)) / 1.15, 1.0);
+}
+"#;
+
+const SHADOW_FRAGMENT_SHADER: &str = r#"#version 330
+void main() {}
+"#;
+
+/// Couches de poils dessinées par-dessus la peau.
+const FUR_LAYERS: u32 = 18;
+
+/// Côté de la carte d'ombre, en pixels.
+const SHADOW_SIZE: i32 = 2048;
+
 const FRAGMENT_SHADER: &str = r#"#version 330
 in vec3 v_pos;
 in vec3 v_normal;
@@ -450,8 +563,12 @@ in vec3 v_head_normal;
 in vec2 v_uv;
 in float v_shade;
 in vec2 v_rest;
+in vec3 v_world;
+in vec2 v_fur;
 flat in int v_mat;
 out vec4 out_color;
+uniform vec4 u_hair; // coupe, longueur des cheveux, barbe, longueur de la barbe
+uniform vec2 u_shell; // couche de poils en cours (0 = la peau, 1 = la pointe), 1 si c'en est une
 uniform sampler2D u_skin0;
 uniform sampler2D u_skin1;
 uniform sampler2D u_skin2;
@@ -471,11 +588,15 @@ uniform vec4 u_makeup; // intensité, écart et hauteur des yeux, hauteur de la 
 uniform sampler2D u_photo;
 uniform vec4 u_photo_fit; // milieu des yeux dans la photo (x, y), taille, rotation
 uniform vec4 u_photo_use; // présence, largeur / hauteur, étirement vertical, yeux de la photo
-uniform vec3 u_photo_tone; // teinte moyenne de la peau sur la photo
+uniform float u_photo_top; // hauteur du front gardée, au-dessus des yeux
+uniform vec4 u_photo_shape; // élargissement, allongement du menton, hauteur des lèvres, du bas du menton
+uniform sampler2DShadow u_shadow; // la tête vue depuis la lumière principale
 uniform vec4 u_anim; // temps, décalage de palette, ouverture de la bouche, paupières (1 = fermées)
 uniform vec3 u_pal[4];
 
 const float PI = 3.14159265359;
+// Brins par pixel de la texture de peau.
+const float FUR_DENSITY = 0.6;
 
 vec3 palette(float x) {
     return clamp(u_pal[0] + u_pal[1] * cos(2.0 * PI * (u_pal[2] * x + u_pal[3])), 0.0, 1.0);
@@ -500,11 +621,39 @@ vec3 skin_at(vec2 uv) {
 }
 
 // Où tombe ce point du visage dans la photo plaquée (calée sur le milieu des yeux, au repos).
-vec2 photo_uv() {
-    vec2 d = v_rest - vec2(0.0, u_makeup.z);
+vec2 photo_at(vec2 rest) {
+    vec2 d = rest - vec2(0.0, u_makeup.z);
+    // Contour : la photo s'élargit au-delà des yeux et s'allonge sous la bouche, pour que le bord
+    // des joues et le menton de la photo tombent sur ceux de la tête.
+    float q = max(abs(d.x) - u_makeup.y, 0.0) / (0.36 - u_makeup.y);
+    d.x += sign(d.x) * u_photo_shape.x * q * q;
+    float low = max(u_photo_shape.z - rest.y, 0.0) / (u_photo_shape.z - u_photo_shape.w);
+    d.y -= u_photo_shape.y * low * low;
     float c = cos(u_photo_fit.w), s = sin(u_photo_fit.w);
     d = vec2(d.x * c - d.y * s, d.x * s + d.y * c) * u_photo_fit.z;
     return vec2(0.5 + u_photo_fit.x + d.x / u_photo_use.y, 0.5 - u_photo_fit.y - d.y * u_photo_use.z);
+}
+vec2 photo_uv() { return photo_at(v_rest); }
+
+// Part de la lumière principale qui arrive ici (0 = dans l'ombre portée du nez, des arcades, du menton).
+float key_shadow(float facing) {
+    vec3 l = normalize(vec3(-0.5, 0.6, 0.65));
+    vec3 r = normalize(cross(vec3(0.0, 1.0, 0.0), l));
+    vec3 p = vec3(dot(v_world, r), dot(v_world, cross(l, r)), -dot(v_world, l)) / 1.15 * 0.5 + 0.5;
+    float bias = 0.003 + 0.006 * (1.0 - facing);
+    float texel = 1.0 / float(textureSize(u_shadow, 0).x);
+    // Lumière large : bord d'ombre doux, seize lectures tournées d'un angle propre à chaque pixel.
+    float spin = hash(gl_FragCoord.xy) * 2.0 * PI;
+    vec2 ax = vec2(cos(spin), sin(spin)) * 4.5 * texel;
+    float sum = 0.0;
+    for (int j = 0; j < 4; j++) {
+        for (int i = 0; i < 4; i++) {
+            vec2 g = vec2(float(i), float(j)) - 1.5;
+            vec2 o = g.x * ax + g.y * vec2(-ax.y, ax.x);
+            sum += texture(u_shadow, vec3(p.xy + o, p.z - bias));
+        }
+    }
+    return sum / 16.0;
 }
 
 void main() {
@@ -516,27 +665,75 @@ void main() {
     float alpha = 1.0, spec = 0.1, gloss = 22.0;
     bool lit = true, glint = false;
     float lips = 0.0, photo = 0.0;
-    if (v_mat <= 1) {
+    if (u_shell.y > 0.5) {
+        // Une couche de poils : un brin par case, plus fin vers sa pointe, de hauteur inégale.
+        if (v_fur.x < 0.004) discard;
+        vec2 cell = v_uv * vec2(738.0, 1667.0) * FUR_DENSITY;
+        vec2 id = floor(cell);
+        vec2 off = fract(cell) - 0.5 - 0.3 * (vec2(hash(id), hash(id + 17.0)) - 0.5);
+        // Les brins se raréfient vers le bord de la chevelure ou de la barbe : pas de contour net.
+        float rel = clamp(v_fur.x / max(max(u_hair.y, u_hair.w), 0.001), 0.0, 1.0);
+        if (hash(id + 3.0) > 0.94 * smoothstep(0.0, 0.5, rel)) discard;
+        float tall = 0.45 + 0.55 * hash(id + 5.0);
+        float t = u_shell.x / tall;
+        if (t > 1.0 || length(off) > 0.5 * (1.0 - 0.75 * t)) discard;
+        alb = u_brow_color * (0.45 + 1.0 * u_shell.x) * (0.55 + 0.9 * hash(id + 9.0));
+        spec = 0.08;
+        gloss = 30.0;
+    } else if (v_mat <= 1) {
         // Un pli profond (rides) peut présenter la peau de dos : elle reste de la peau.
         if (gl_FrontFacing || v_pos.z > 0.2) {
             alb = skin_at(v_mat == 0 ? v_uv : u_flat_uv) * tone;
             if (u_photo_use.x > 0.0) {
                 // Photo plaquée de face, calée sur le milieu des yeux ; elle suit la peau quand le
                 // visage bouge (position au repos). Le reste de la tête prend sa teinte de peau.
+                // Teinte de la peau : lue sur la photo même, aux deux joues et au front.
+                vec2 cheek = vec2(u_makeup.y + 0.03, u_makeup.z - 0.13);
+                vec3 own = (textureLod(u_photo, photo_at(cheek), 5.0).rgb + textureLod(u_photo, photo_at(cheek * vec2(-1.0, 1.0)), 5.0).rgb
+                    + textureLod(u_photo, photo_at(vec2(0.0, u_makeup.z + 0.14)), 5.0).rgb) / 3.0;
                 vec3 base = max(skin_at(u_flat_uv), vec3(0.05));
-                alb *= clamp(u_photo_tone / base, 0.3, 1.6);
+                alb *= clamp(own / base, 0.3, 1.6);
                 vec2 puv = photo_uv();
                 vec2 edge = min(puv, 1.0 - puv);
                 float w = smoothstep(0.0, 0.03, min(edge.x, edge.y));
-                // Zone plaquée resserrée sur le visage : au-delà, le fond de la photo baverait sur les joues.
-                w *= smoothstep(1.0, 0.68, length((v_rest - vec2(0.0, -0.08)) / vec2(0.33, 0.56)));
-                w *= smoothstep(0.3, 0.65, normalize(v_head_normal).z) * u_photo_use.x;
+                // La photo couvre tout le visage, jusqu'aux mâchoires (la barbe y tient entière) ; elle
+                // s'efface au bord du visage (tempes, dessous du menton), devant les oreilles,
+                // et au-dessus du front : plus haut, ce seraient les cheveux plaqués sur le crâne.
+                vec3 hn = normalize(v_head_normal);
+                w *= max(smoothstep(0.03, 0.3, hn.z), smoothstep(0.26, 0.18, abs(v_rest.x)));
+                w *= smoothstep(-0.1, 0.0, v_pos.z) * (1.0 - smoothstep(0.385, 0.405, abs(v_rest.x)) * step(u_photo_shape.z + 0.06, v_rest.y));
+                // Une barbe choisie remplace celle de la photo : la peau la recouvre.
+                if (u_hair.z > 0.5) w *= 1.0 - v_fur.y;
+                w *= mix(1.0, smoothstep(-0.8, -0.45, hn.y), smoothstep(u_makeup.w - 0.08, u_makeup.w - 0.16, v_rest.y));
+                w *= smoothstep(-0.62, -0.54, v_rest.y);
+                float up = v_rest.y - u_makeup.z;
+                w *= smoothstep(u_photo_top + 0.08, u_photo_top - 0.08, up) * u_photo_use.x;
+                // Les cheveux (bien plus sombres que la peau) ne sont pas plaqués sur le crâne nu : mèche
+                // qui retombe sur le front, pattes le long des tempes.
+                float skin_lum = max(dot(own, vec3(0.3, 0.59, 0.11)), 0.02);
+                float dark = dot(textureLod(u_photo, clamp(puv, 0.0, 1.0), 4.0).rgb, vec3(0.3, 0.59, 0.11)) / skin_lum;
+                float hair = max(smoothstep(0.11, 0.17, up), smoothstep(0.26, 0.32, abs(v_rest.x)) * smoothstep(-0.16, -0.08, up));
+                // Tout au bord, devant l'oreille : un casque, des cheveux longs, tout ce qui n'est pas clair.
+                float rim = smoothstep(0.32, 0.36, abs(v_rest.x)) * step(u_photo_shape.z, v_rest.y);
+                w *= mix(1.0, smoothstep(0.7, 0.95, dot(textureLod(u_photo, clamp(puv, 0.0, 1.0), 2.5).rgb, vec3(0.3, 0.59, 0.11)) / skin_lum), rim);
+                w *= mix(1.0, smoothstep(0.4, 0.8, dark), hair);
+                // Sur le front, les mèches fines aussi : tout ce qui tranche en sombre sur la peau.
+                float strand = min(dot(textureLod(u_photo, clamp(puv, 0.0, 1.0), 1.5).rgb, vec3(0.3, 0.59, 0.11)), dot(textureLod(u_photo, clamp(puv, 0.0, 1.0), 3.0).rgb, vec3(0.3, 0.59, 0.11)) + 0.04) / skin_lum;
+                w *= mix(1.0, smoothstep(0.74, 0.94, strand), smoothstep(0.13, 0.18, up));
                 // Paupière qui se ferme : elle montre de la peau, pas l'œil de la photo étiré dessus.
                 vec2 lid = (vec2(abs(v_rest.x) - u_makeup.y, v_rest.y - u_makeup.z)) / vec2(0.1, 0.055);
                 w *= 1.0 - u_anim.w * smoothstep(1.0, 0.6, length(lid));
-                alb = mix(alb, texture(u_photo, clamp(puv, 0.0, 1.0)).rgb, w);
+                vec3 shot = texture(u_photo, clamp(puv, 0.0, 1.0)).rgb;
+                // Mèches fines sur le front : un trait sombre sur peau claire est fondu dans son voisinage.
+                float fine = dot(textureLod(u_photo, clamp(puv, 0.0, 1.0), 1.0).rgb, vec3(0.3, 0.59, 0.11));
+                float wide = dot(textureLod(u_photo, clamp(puv, 0.0, 1.0), 4.5).rgb, vec3(0.3, 0.59, 0.11));
+                float thin = smoothstep(0.012, 0.05, wide - fine) * smoothstep(0.12, 0.17, up);
+                shot = mix(shot, textureLod(u_photo, clamp(puv, 0.0, 1.0), 5.5).rgb * 1.04, thin);
+                alb = mix(alb, shot, w);
                 photo = w;
             }
+            // Sous les cheveux et la barbe, la peau s'assombrit (racines).
+            alb = mix(alb, u_brow_color * 0.55, 0.75 * smoothstep(0.1, 0.6, v_fur.x / max(max(u_hair.y, u_hair.w), 0.001)));
             if (u_makeup.x > 0.0 && v_pos.z > 0.1) {
                 // Lèvres : là où la texture rougit, autour de la bouche (qui s'ouvre vers le bas).
                 float jaw = u_anim.z * 0.07;
@@ -645,11 +842,15 @@ void main() {
         vec3 d1 = clamp((n1 + wrap) / (1.0 + wrap), 0.0, 1.0);
         vec3 d2 = clamp((n2 + wrap) / (1.0 + wrap), 0.0, 1.0);
         vec3 key = vec3(1.0, 0.95, 0.88) * 1.3;
-        vec3 fill = vec3(0.62, 0.72, 0.9) * 0.2;
+        vec3 fill = vec3(0.62, 0.72, 0.9) * 0.26;
+        // Ombres portées : elles ne comptent que sur ce qui regarde la lumière (ailleurs, le modelé
+        // suffit), et leur bord rougit sur la peau.
+        float sh = mix(1.0, key_shadow(clamp(n1, 0.0, 1.0)), 0.85 * smoothstep(0.0, 0.3, n1));
+        vec3 shed = skin ? vec3(pow(sh, 0.7), sh, pow(sh, 1.2)) : vec3(sh);
         vec3 sky = mix(vec3(0.1, 0.08, 0.07), vec3(0.24, 0.24, 0.27), n.y * 0.5 + 0.5);
         // Les creux reçoivent moins de ciel, et un peu moins de lumière directe ; ils rougissent.
         vec3 hollow = skin ? mix(vec3(1.0, 0.55, 0.45), vec3(1.0), shade) : vec3(1.0);
-        vec3 light = sky * shade * hollow + (key * d1 + fill * d2) * (0.4 + 0.6 * shade);
+        vec3 light = sky * shade * hollow + (key * d1 * shed + fill * d2) * (0.4 + 0.6 * shade);
         // Une photo porte déjà sa lumière : on ne lui ajoute qu'un peu de modelé.
         col = lin * mix(light, vec3(1.0), photo * 0.65);
         // Reflets : deux lobes (net et large), plus forts à contre-jour (Fresnel).
@@ -657,7 +858,9 @@ void main() {
         float fresnel = 0.04 + 0.96 * pow(1.0 - facing, 5.0);
         float ndh = max(dot(n, normalize(l1 + view)), 0.0);
         float lobes = 0.7 * pow(ndh, gloss) + 0.3 * pow(ndh, gloss * 0.25);
-        col += spec * lobes * (0.5 + 4.0 * fresnel) * max(n1, 0.0) * shade * key;
+        col += spec * lobes * (0.5 + 4.0 * fresnel) * max(n1, 0.0) * shade * sh * key;
+        // Hautes lumières arrondies plutôt que coupées net : le front ne brûle plus.
+        col = mix(col, 0.6 + 0.4 * (1.0 - exp(-(col - 0.6) / 0.4)), step(0.6, col));
         col = pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2));
         rim = pow(1.0 - facing, 3.0);
     }
@@ -723,6 +926,8 @@ pub struct FaceRenderer {
     targets: HashMap<usize, Target>,
     /// Photos plaquées, par identifiant.
     photos: HashMap<u64, glow::Texture>,
+    /// Carte d'ombre de la lumière principale : programme, cadre, profondeur.
+    shadow: (glow::Program, glow::Framebuffer, glow::Texture),
     poser: Poser,
 }
 
@@ -761,21 +966,56 @@ impl FaceRenderer {
     pub fn new(gl: &glow::Context) -> Result<Self, String> {
         let poser = Poser::new(Head::parse(HEAD)?);
         unsafe {
-            let program = gl.create_program()?;
-            for (kind, src) in [(glow::VERTEX_SHADER, VERTEX_SHADER), (glow::FRAGMENT_SHADER, FRAGMENT_SHADER)] {
-                let shader = gl.create_shader(kind)?;
-                gl.shader_source(shader, src);
-                gl.compile_shader(shader);
-                if !gl.get_shader_compile_status(shader) {
-                    return Err(format!("shader du visage : {}", gl.get_shader_info_log(shader)));
+            let build = |vertex: &str, fragment: &str| -> Result<glow::Program, String> {
+                let program = gl.create_program()?;
+                for (kind, src) in [(glow::VERTEX_SHADER, vertex), (glow::FRAGMENT_SHADER, fragment)] {
+                    let shader = gl.create_shader(kind)?;
+                    gl.shader_source(shader, src);
+                    gl.compile_shader(shader);
+                    if !gl.get_shader_compile_status(shader) {
+                        return Err(format!("shader du visage : {}", gl.get_shader_info_log(shader)));
+                    }
+                    gl.attach_shader(program, shader);
+                    gl.delete_shader(shader);
                 }
-                gl.attach_shader(program, shader);
-                gl.delete_shader(shader);
+                gl.link_program(program);
+                if !gl.get_program_link_status(program) {
+                    return Err(format!("shader du visage : {}", gl.get_program_info_log(program)));
+                }
+                Ok(program)
+            };
+            let program = build(VERTEX_SHADER, FRAGMENT_SHADER)?;
+            let shadow_program = build(SHADOW_VERTEX_SHADER, SHADOW_FRAGMENT_SHADER)?;
+            // Carte d'ombre : une texture de profondeur comparée par la carte graphique (bords doux).
+            let shadow_texture = gl.create_texture()?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(shadow_texture));
+            for (name, value) in [
+                (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
+                (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+                (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+                (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+                (glow::TEXTURE_COMPARE_MODE, glow::COMPARE_REF_TO_TEXTURE),
+                (glow::TEXTURE_COMPARE_FUNC, glow::LEQUAL),
+            ] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, name, value as i32);
             }
-            gl.link_program(program);
-            if !gl.get_program_link_status(program) {
-                return Err(format!("shader du visage : {}", gl.get_program_info_log(program)));
-            }
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::DEPTH_COMPONENT24 as i32,
+                SHADOW_SIZE,
+                SHADOW_SIZE,
+                0,
+                glow::DEPTH_COMPONENT,
+                glow::UNSIGNED_INT,
+                glow::PixelUnpackData::Slice(None),
+            );
+            let shadow_fbo = gl.create_framebuffer()?;
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(shadow_fbo));
+            gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::TEXTURE_2D, Some(shadow_texture), 0);
+            gl.draw_buffer(glow::NONE);
+            gl.read_buffer(glow::NONE);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             let vao = gl.create_vertex_array()?;
             let vbo = gl.create_buffer()?;
             let ebo = gl.create_buffer()?;
@@ -803,6 +1043,7 @@ impl FaceRenderer {
                 lashes: load_texture(gl, LASHES)?,
                 targets: HashMap::new(),
                 photos: HashMap::new(),
+                shadow: (shadow_program, shadow_fbo, shadow_texture),
                 poser,
             };
             gl.bind_texture(glow::TEXTURE_2D, None);
@@ -814,6 +1055,9 @@ impl FaceRenderer {
         self.retain(gl, |_| false);
         unsafe {
             gl.delete_program(self.program);
+            gl.delete_program(self.shadow.0);
+            gl.delete_framebuffer(self.shadow.1);
+            gl.delete_texture(self.shadow.2);
             gl.delete_vertex_array(self.vao);
             gl.delete_buffer(self.vbo);
             gl.delete_buffer(self.ebo);
@@ -938,23 +1182,15 @@ impl FaceRenderer {
             let (fbo, texture) = self.target(gl, k, size).map(|t| (t.fbo, t.texture))?;
             let (palette, hue, time, scale) = look;
 
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-            gl.viewport(0, 0, size.0 as i32, size.1 as i32);
             gl.disable(glow::BLEND);
             gl.disable(glow::CULL_FACE);
             gl.enable(glow::DEPTH_TEST);
             gl.depth_func(glow::LEQUAL);
             gl.depth_mask(true);
-            gl.clear_color(0.0, 0.0, 0.0, 0.0);
             gl.clear_depth_f32(1.0);
-            gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
-
-            gl.use_program(Some(self.program));
             gl.bind_vertex_array(Some(self.vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, as_bytes(self.poser.pose(d)), glow::STREAM_DRAW);
-
-            let loc = |name: &str| gl.get_uniform_location(self.program, name);
             // Rotation de la tête : lacet, tangage, roulis.
             let ((sy, cy), (sx, cx), (sz, cz)) = (d.turn[0].sin_cos(), d.turn[1].sin_cos(), d.turn[2].sin_cos());
             let ry = [[cy, 0.0, -sy], [0.0, 1.0, 0.0], [sy, 0.0, cy]];
@@ -965,6 +1201,28 @@ impl FaceRenderer {
                 std::array::from_fn(|c| std::array::from_fn(|r| (0..3).map(|k| a[k][r] * b[c][k]).sum()))
             };
             let rot = mul(mul(ry, rx), rz);
+            let ranges = self.poser.head.ranges;
+            let draw = |m: usize| {
+                let (start, count) = ranges[m];
+                gl.draw_elements(glow::TRIANGLES, count as i32, glow::UNSIGNED_INT, (start * std::mem::size_of::<u32>()) as i32);
+            };
+
+            // Passe d'ombre : la tête vue depuis la lumière principale.
+            let (shadow_program, shadow_fbo, shadow_texture) = self.shadow;
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(shadow_fbo));
+            gl.viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
+            gl.clear(glow::DEPTH_BUFFER_BIT);
+            gl.use_program(Some(shadow_program));
+            gl.uniform_matrix_3_f32_slice(gl.get_uniform_location(shadow_program, "u_rot").as_ref(), false, rot.as_flattened());
+            (0..OPAQUE).for_each(draw);
+
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            gl.viewport(0, 0, size.0 as i32, size.1 as i32);
+            gl.clear_color(0.0, 0.0, 0.0, 0.0);
+            gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+
+            gl.use_program(Some(self.program));
+            let loc = |name: &str| gl.get_uniform_location(self.program, name);
             gl.uniform_matrix_3_f32_slice(loc("u_rot").as_ref(), false, rot.as_flattened());
             // Cadrage : le visage seul est plus serré, centré entre le front et le menton.
             let (span, center) = if d.only { (1.12, -0.07) } else { (1.5, 0.02) };
@@ -1003,11 +1261,13 @@ impl FaceRenderer {
             let hairs_unit = unit.get();
             bind("u_hairs", self.brows);
             bind("u_photo", photo.map_or(self.teeth, |(_, t)| t));
+            bind("u_shadow", shadow_texture);
             let fit = d.photo_fit;
-            let (shown, aspect, tone) = photo.map_or((0.0, 1.0, [1.0; 3]), |(p, _)| (d.photo_mix, p.width as f32 / p.height.max(1) as f32, p.tone));
+            let (shown, aspect) = photo.map_or((0.0, 1.0), |(p, _)| (d.photo_mix, p.width as f32 / p.height.max(1) as f32));
             gl.uniform_4_f32(loc("u_photo_fit").as_ref(), fit[0], fit[1], fit[2], fit[3]);
             gl.uniform_4_f32(loc("u_photo_use").as_ref(), shown, aspect, fit[4], d.photo_eyes as i32 as f32);
-            gl.uniform_3_f32(loc("u_photo_tone").as_ref(), tone[0], tone[1], tone[2]);
+            gl.uniform_1_f32(loc("u_photo_top").as_ref(), fit[5]);
+            gl.uniform_4_f32(loc("u_photo_shape").as_ref(), fit[6], fit[7], self.poser.seam, CHIN_EDGE);
 
             gl.uniform_2_f32(loc("u_flat_uv").as_ref(), self.poser.head.flat_uv[0], self.poser.head.flat_uv[1]);
             // Maquillage : intensité, et où sont les yeux et la bouche de ce personnage.
@@ -1028,12 +1288,17 @@ impl FaceRenderer {
             let flat: Vec<f32> = palette.coefs().iter().flatten().copied().collect();
             gl.uniform_3_f32_slice(loc("u_pal[0]").as_ref(), &flat);
 
-            let ranges = self.poser.head.ranges;
-            let draw = |m: usize| {
-                let (start, count) = ranges[m];
-                gl.draw_elements(glow::TRIANGLES, count as i32, glow::UNSIGNED_INT, (start * std::mem::size_of::<u32>()) as i32);
-            };
+            gl.uniform_4_f32_slice(loc("u_hair").as_ref(), &d.fur);
+            gl.uniform_2_f32(loc("u_shell").as_ref(), 0.0, 0.0);
             (0..OPAQUE).for_each(draw);
+            // Cheveux et barbe : la peau redessinée en couches (voir le shader).
+            if (d.fur[1] > 0.0 || d.fur[3] > 0.0) && matches!(d.look, Look::Natural | Look::Projection) {
+                for layer in 1..=FUR_LAYERS {
+                    gl.uniform_2_f32(loc("u_shell").as_ref(), layer as f32 / FUR_LAYERS as f32, 1.0);
+                    draw(0);
+                }
+                gl.uniform_2_f32(loc("u_shell").as_ref(), 0.0, 0.0);
+            }
             // Sourcils et cils : transparents, par-dessus la peau, sans écrire la profondeur.
             // Le spectre et l'hologramme s'en passent (ils feraient des taches sombres).
             // Une photo bien présente apporte déjà les siens.

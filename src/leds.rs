@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write as _};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -39,7 +39,7 @@ pub const MAX_COUNT: u32 = 2000;
 pub const ORDERS: [&str; 6] = ["GRB", "RGB", "BRG", "RBG", "BGR", "GBR"];
 
 /// Modèles de contrôleurs proposés : nom, pins des sorties (None : à lire sur le contrôleur).
-pub const MODELS: [(&str, &[Option<u8>]); 4] = [
+pub const MODELS: [(&str, &[Option<u8>]); 5] = [
     (
         "ESP32 DevKitC (8 sorties)",
         &[Some(16), Some(17), Some(18), Some(19), Some(21), Some(22), Some(23), Some(27)],
@@ -47,6 +47,8 @@ pub const MODELS: [(&str, &[Option<u8>]); 4] = [
     ("ESP32 (1 sortie, pin 16)", &[Some(16)]),
     ("Gledopto 4 sorties", &[None, None, None, None]),
     ("Gledopto 6 sorties", &[None, None, None, None, None, None]),
+    // GL-C-619WL : sorties IO16, IO14, IO13, IO12, IO4, IO2, dans l'ordre du bornier.
+    ("Gledopto Elite 6D-EXMU (6 sorties)", &[Some(16), Some(14), Some(13), Some(12), Some(4), Some(2)]),
 ];
 
 /// Modèles de PixLite proposés : nom, nombre de sorties.
@@ -2180,10 +2182,116 @@ pub enum ScenarioKind {
     Pulse,
     /// Ciel étoilé : chaque LED est une étoile, plus ou moins brillante, qui scintille doucement.
     Stars,
+    /// Une couleur remplit le bandeau, puis une autre la remplace.
+    Wipe,
+    /// Les LEDs s'allument une à une au hasard, puis s'éteignent de même.
+    Dissolve,
+    /// Vagues de lumière qui courent le long des bandeaux.
+    Running,
+    /// Rampes de lumière qui défilent.
+    Saw,
+    /// Un bloc vif court sur un fond de couleur.
+    Chase,
+    /// Toute l'installation change doucement de couleur.
+    Colorloop,
+    /// Chaque LED prend une couleur au hasard, qui change en fondu.
+    Dynamic,
+    /// Un segment qui tourne en s'allongeant et en se rétractant.
+    Android,
+    /// Voiles de lumière lents qui se croisent.
+    Aurora,
+    /// Houle bleu-vert en plusieurs couches, avec de l'écume.
+    Pacifica,
+    /// Arc-en-ciel dont la lumière ondule.
+    Pride,
+    /// Plusieurs points de couleur qui vont et viennent, chacun à sa cadence.
+    Juggle,
+    /// Un point qui se balance en laissant une traîne.
+    Sinelon,
+    /// Bandes de couleur qui pulsent sur chaque temps.
+    Bpm,
+    /// Gerbes d'étincelles qui éclatent, bandeau par bandeau.
+    Fireworks,
+    /// Grains qui sautent du bas des bandeaux, chacun à son heure.
+    Popcorn,
+    /// Une goutte gonfle en haut, tombe et éclabousse en bas.
+    Drip,
+    /// Chaque bandeau vacille comme une flamme, à sa façon.
+    Candle,
+    /// Dégradé qui défile, piqué d'éclats blancs.
+    Glitter,
+    /// Deux couleurs qui tournent en clignotant.
+    Police,
+    /// Des briques tombent et s'empilent, puis tout s'efface.
+    Tetris,
+    /// La lumière monte du bas, du rouge au blanc, puis redescend.
+    Sunrise,
+    /// Des paires d'yeux apparaissent, clignent et disparaissent.
+    Eyes,
+    /// Zones de couleur qui s'écoulent depuis le milieu des bandeaux.
+    Flow,
+    /// Un motif qui part dans un sens, ralentit et repart dans l'autre.
+    Washer,
+    /// Couleurs qui dérivent comme des nuages.
+    Noise,
+    /// Points régulièrement espacés qui grossissent et rétrécissent.
+    Spots,
+    /// Pluie de code : têtes claires et traînes qui s'effacent.
+    Matrix,
+    /// Une onde part du milieu des bandeaux à chaque temps.
+    BeatWaves,
+    /// Taches de lumière colorées qui se promènent et se croisent.
+    Spotlights,
+    /// Deux couleurs qui alternent d'une LED à l'autre, en fondu.
+    Railway,
+    /// Trois blocs de couleur qui se suivent.
+    TriChase,
+    /// Trois barres qui oscillent et se mélangent en se croisant.
+    Oscillate,
+    /// Rafale de flashs sur chaque temps.
+    StrobeMega,
+    /// Lueur changeante d'un écran de télé.
+    Tv,
+    /// Graves, médiums et aigus remplissent chacun le bandeau selon leur force, et se mélangent.
+    FxEnergy,
+    /// Barre qui monte avec les graves, éclats sur les aigus.
+    FxPower,
+    /// Chaque groupe s'allume selon la force de sa part du son, des graves aux aigus.
+    FxMagnitude,
+    /// Dégradé dont chaque zone suit sa fréquence : graves d'un bout, aigus de l'autre.
+    FxWavelength,
+    /// Une seule couleur pour tout : rouge des graves, vert des médiums, bleu des aigus.
+    FxSpectrum,
+    /// Le son défile depuis le milieu des bandeaux : on voit la seconde qui vient de passer.
+    FxScroll,
+    /// Chaque groupe est une colonne d'égaliseur, des graves aux aigus.
+    FxEqualizer,
+    /// Le bandeau est découpé en blocs, chacun suit une bande du son.
+    FxBlocks,
+    /// Une barre traverse le bandeau à chaque temps, dans un sens puis dans l'autre.
+    FxBar,
+    /// À chaque temps, une nouvelle couleur recouvre la précédente.
+    FxMultiBar,
+    /// Gouttes graves, médiums et aiguës, qui brillent avec leur part du son.
+    FxRain,
+    /// Flash sur chaque coup de grosse caisse, crépitement sur les aigus.
+    FxStrobe,
+    /// Un dégradé qui avance au pas du son : il s'arrête quand la musique s'arrête.
+    FxMarching,
+    /// Les couleurs coulent du milieu vers les bouts, poussées par le son.
+    FxMelt,
+    /// Bulles de couleur lentes, que le son remue.
+    FxLava,
+    /// Un point va et vient au pas du son et grossit avec les graves.
+    FxScan,
+    /// À chaque temps, une poignée de LEDs au hasard s'allume avec le son.
+    FxPixels,
+    /// Flammes qui montent avec les graves.
+    FxFire,
 }
 
 impl ScenarioKind {
-    pub const ALL: [ScenarioKind; 23] = [
+    pub const ALL: [ScenarioKind; 76] = [
         ScenarioKind::Sequence,
         ScenarioKind::HeartBeat,
         ScenarioKind::Wave,
@@ -2207,11 +2315,64 @@ impl ScenarioKind {
         ScenarioKind::Strobe,
         ScenarioKind::Pulse,
         ScenarioKind::Stars,
+        ScenarioKind::Wipe,
+        ScenarioKind::Dissolve,
+        ScenarioKind::Running,
+        ScenarioKind::Saw,
+        ScenarioKind::Chase,
+        ScenarioKind::Colorloop,
+        ScenarioKind::Dynamic,
+        ScenarioKind::Android,
+        ScenarioKind::Aurora,
+        ScenarioKind::Pacifica,
+        ScenarioKind::Pride,
+        ScenarioKind::Juggle,
+        ScenarioKind::Sinelon,
+        ScenarioKind::Bpm,
+        ScenarioKind::Fireworks,
+        ScenarioKind::Popcorn,
+        ScenarioKind::Drip,
+        ScenarioKind::Candle,
+        ScenarioKind::Glitter,
+        ScenarioKind::Police,
+        ScenarioKind::Tetris,
+        ScenarioKind::Sunrise,
+        ScenarioKind::Eyes,
+        ScenarioKind::Flow,
+        ScenarioKind::Washer,
+        ScenarioKind::Noise,
+        ScenarioKind::Spots,
+        ScenarioKind::Matrix,
+        ScenarioKind::BeatWaves,
+        ScenarioKind::Spotlights,
+        ScenarioKind::Railway,
+        ScenarioKind::TriChase,
+        ScenarioKind::Oscillate,
+        ScenarioKind::StrobeMega,
+        ScenarioKind::Tv,
+        ScenarioKind::FxEnergy,
+        ScenarioKind::FxPower,
+        ScenarioKind::FxMagnitude,
+        ScenarioKind::FxWavelength,
+        ScenarioKind::FxSpectrum,
+        ScenarioKind::FxScroll,
+        ScenarioKind::FxEqualizer,
+        ScenarioKind::FxBlocks,
+        ScenarioKind::FxBar,
+        ScenarioKind::FxMultiBar,
+        ScenarioKind::FxRain,
+        ScenarioKind::FxStrobe,
+        ScenarioKind::FxMarching,
+        ScenarioKind::FxMelt,
+        ScenarioKind::FxLava,
+        ScenarioKind::FxScan,
+        ScenarioKind::FxPixels,
+        ScenarioKind::FxFire,
     ];
 
     /// Effets qui clignotent fort : jamais tirés au hasard par l'enchaînement.
     pub fn harsh(self) -> bool {
-        matches!(self, ScenarioKind::Strobe | ScenarioKind::Lightning)
+        matches!(self, ScenarioKind::Strobe | ScenarioKind::Lightning | ScenarioKind::StrobeMega | ScenarioKind::Police | ScenarioKind::FxStrobe)
     }
 
     pub fn name(self) -> &'static str {
@@ -2239,6 +2400,59 @@ impl ScenarioKind {
             ScenarioKind::Strobe => "Stroboscope (sur les temps)",
             ScenarioKind::Pulse => "Pulsation (son)",
             ScenarioKind::Stars => "Ciel étoilé",
+            ScenarioKind::Wipe => "Balayage de couleur",
+            ScenarioKind::Dissolve => "Dissolution",
+            ScenarioKind::Running => "Lumières qui courent",
+            ScenarioKind::Saw => "Dents de scie",
+            ScenarioKind::Chase => "Poursuite",
+            ScenarioKind::Colorloop => "Roue des couleurs",
+            ScenarioKind::Dynamic => "Couleurs au hasard",
+            ScenarioKind::Android => "Chargement",
+            ScenarioKind::Aurora => "Aurore boréale",
+            ScenarioKind::Pacifica => "Océan",
+            ScenarioKind::Pride => "Vagues arc-en-ciel",
+            ScenarioKind::Juggle => "Jonglage",
+            ScenarioKind::Sinelon => "Pendule",
+            ScenarioKind::Bpm => "Bandes sur le tempo",
+            ScenarioKind::Fireworks => "Feux d'artifice",
+            ScenarioKind::Popcorn => "Pop-corn",
+            ScenarioKind::Drip => "Goutte à goutte",
+            ScenarioKind::Candle => "Bougies",
+            ScenarioKind::Glitter => "Paillettes",
+            ScenarioKind::Police => "Gyrophare",
+            ScenarioKind::Tetris => "Briques",
+            ScenarioKind::Sunrise => "Lever de soleil",
+            ScenarioKind::Eyes => "Yeux dans le noir",
+            ScenarioKind::Flow => "Flux",
+            ScenarioKind::Washer => "Machine à laver",
+            ScenarioKind::Noise => "Nuages de couleur",
+            ScenarioKind::Spots => "Points qui respirent",
+            ScenarioKind::Matrix => "Matrice",
+            ScenarioKind::BeatWaves => "Ondes de rythme",
+            ScenarioKind::Spotlights => "Projecteurs",
+            ScenarioKind::Railway => "Passage à niveau",
+            ScenarioKind::TriChase => "Trois couleurs",
+            ScenarioKind::Oscillate => "Oscillation",
+            ScenarioKind::StrobeMega => "Stroboscope en rafale",
+            ScenarioKind::Tv => "Télévision",
+            ScenarioKind::FxEnergy => "Énergie",
+            ScenarioKind::FxPower => "Puissance",
+            ScenarioKind::FxMagnitude => "Magnitude",
+            ScenarioKind::FxWavelength => "Longueur d'onde",
+            ScenarioKind::FxSpectrum => "Spectre",
+            ScenarioKind::FxScroll => "Défilement du son",
+            ScenarioKind::FxEqualizer => "Égaliseur",
+            ScenarioKind::FxBlocks => "Blocs",
+            ScenarioKind::FxBar => "Barre sur le tempo",
+            ScenarioKind::FxMultiBar => "Barres multicolores",
+            ScenarioKind::FxRain => "Pluie sonore",
+            ScenarioKind::FxStrobe => "Stroboscope sonore",
+            ScenarioKind::FxMarching => "Marche",
+            ScenarioKind::FxMelt => "Fonte",
+            ScenarioKind::FxLava => "Lampe à lave",
+            ScenarioKind::FxScan => "Scanner sonore",
+            ScenarioKind::FxPixels => "Pixels",
+            ScenarioKind::FxFire => "Feu sonore",
         }
     }
 }
@@ -2338,11 +2552,14 @@ pub struct Tune {
     /// Sens inversé le long des bandeaux.
     pub reverse: bool,
     pub mirror: LedMirror,
+    /// Décalage des bandeaux d'un même groupe (0 : ils jouent ensemble, 1 : étalés jusqu'au
+    /// groupe suivant, chacun avec son propre hasard).
+    pub spread: f32,
 }
 
 impl Default for Tune {
     fn default() -> Self {
-        Self { speed: 1.0, comets: 4, size: 1.0, density: 1.0, hue: 0.0, color_speed: 0.0, saturation: 1.0, reverse: false, mirror: LedMirror::default() }
+        Self { speed: 1.0, comets: 4, size: 1.0, density: 1.0, hue: 0.0, color_speed: 0.0, saturation: 1.0, reverse: false, mirror: LedMirror::default(), spread: 0.0 }
     }
 }
 
@@ -2423,6 +2640,60 @@ impl Source {
                     K::Lightning => Knobs { density: Some("Fréquence des éclairs"), along: false, ..k },
                     K::Strobe => Knobs { size: Some("Durée du flash"), along: false, ..k },
                     K::Stars => Knobs { density: Some("Quantité d'étoiles"), along: false, groups: false, ..k },
+                    K::Wipe => Knobs { ..k },
+                    K::Dissolve => Knobs { density: Some("Part des LEDs allumées"), ..k },
+                    K::Running => Knobs { size: Some("Longueur des vagues"), ..k },
+                    K::Saw => Knobs { size: Some("Longueur des dents"), ..k },
+                    K::Chase => Knobs { size: Some("Longueur du bloc"), ..k },
+                    K::Colorloop => Knobs { along: false, ..k },
+                    K::Dynamic => Knobs { ..k },
+                    K::Android => Knobs { size: Some("Longueur du segment"), ..k },
+                    K::Aurora => Knobs { size: Some("Largeur des voiles"), ..k },
+                    K::Pacifica => Knobs { size: Some("Longueur de la houle"), ..k },
+                    K::Pride => Knobs { size: Some("Étirement"), ..k },
+                    K::Juggle => Knobs { size: Some("Taille des points"), density: Some("Nombre de points"), ..k },
+                    K::Sinelon => Knobs { size: Some("Taille du point"), ..k },
+                    K::Bpm => Knobs { size: Some("Étirement"), ..k },
+                    K::Fireworks => Knobs { size: Some("Taille des gerbes"), density: Some("Nombre de gerbes"), ..k },
+                    K::Popcorn => Knobs { size: Some("Taille des grains"), density: Some("Nombre de grains"), ..k },
+                    K::Drip => Knobs { size: Some("Taille des gouttes"), ..k },
+                    K::Candle => Knobs { along: false, ..k },
+                    K::Glitter => Knobs { size: Some("Étirement"), density: Some("Quantité de paillettes"), ..k },
+                    K::Police => Knobs { size: Some("Largeur des feux"), ..k },
+                    K::Tetris => Knobs { size: Some("Taille des briques"), ..k },
+                    K::Sunrise => Knobs { ..k },
+                    K::Eyes => Knobs { size: Some("Taille des yeux"), density: Some("Fréquence"), ..k },
+                    K::Flow => Knobs { size: Some("Largeur des zones"), ..k },
+                    K::Washer => Knobs { size: Some("Étirement"), ..k },
+                    K::Noise => Knobs { size: Some("Taille des nuages"), ..k },
+                    K::Spots => Knobs { size: Some("Taille des points"), density: Some("Nombre de points"), ..k },
+                    K::Matrix => Knobs { size: Some("Longueur des traînes"), density: Some("Nombre de filets"), ..k },
+                    K::BeatWaves => Knobs { size: Some("Longueur des ondes"), ..k },
+                    K::Spotlights => Knobs { size: Some("Largeur des taches"), density: Some("Nombre de taches"), ..k },
+                    K::Railway => Knobs { size: Some("Taille des blocs"), ..k },
+                    K::TriChase => Knobs { size: Some("Longueur des blocs"), ..k },
+                    K::Oscillate => Knobs { size: Some("Largeur des barres"), ..k },
+                    K::StrobeMega => Knobs { along: false, ..k },
+                    K::Tv => Knobs { along: false, ..k },
+                    K::FxEnergy => Knobs { size: Some("Longueur"), ..k },
+                    K::FxPower => Knobs { size: Some("Hauteur"), density: Some("Éclats des aigus"), ..k },
+                    K::FxMagnitude => Knobs { along: false, ..k },
+                    K::FxWavelength => Knobs { size: Some("Étirement"), ..k },
+                    K::FxSpectrum => Knobs { along: false, ..k },
+                    K::FxScroll => Knobs { size: Some("Durée visible"), ..k },
+                    K::FxEqualizer => Knobs { size: Some("Hauteur"), ..k },
+                    K::FxBlocks => Knobs { density: Some("Nombre de blocs"), ..k },
+                    K::FxBar => Knobs { ..k },
+                    K::FxMultiBar => Knobs { ..k },
+                    K::FxRain => Knobs { size: Some("Longueur des gouttes"), density: Some("Nombre de gouttes"), ..k },
+                    K::FxStrobe => Knobs { density: Some("Crépitement des aigus"), along: false, ..k },
+                    K::FxMarching => Knobs { size: Some("Étirement"), ..k },
+                    K::FxMelt => Knobs { size: Some("Étirement"), ..k },
+                    K::FxLava => Knobs { size: Some("Taille des bulles"), ..k },
+                    K::FxScan => Knobs { size: Some("Taille du point"), ..k },
+                    K::FxPixels => Knobs { density: Some("Part des LEDs allumées"), ..k },
+                    K::FxFire => Knobs { size: Some("Hauteur des flammes"), ..k },
+
                 }
             }
             Source::VideoAverage | Source::Solid | Source::Identify | Source::Off => k,
@@ -2557,6 +2828,43 @@ pub struct Music {
     /// grosse caisse.
     pub env: f32,
     pub kick: f32,
+    /// Niveau des graves, des médiums et des aigus (0-1).
+    pub bands: [f32; 3],
+    /// Ces niveaux aux instants passés, du plus récent au plus ancien, `HIST_RATE` fois par seconde.
+    pub hist: [[f32; 3]; HIST],
+    /// Chemin parcouru par le son : avance avec le volume, s'arrête dans le silence.
+    pub flow: f32,
+}
+
+/// Longueur et cadence de l'historique du son (un peu plus d'une seconde).
+pub const HIST: usize = 32;
+pub const HIST_RATE: f64 = 24.0;
+
+/// Suit le son d'une image à l'autre pour les effets qui en ont besoin (historique, chemin parcouru).
+#[derive(Default)]
+pub struct MusicTrack {
+    hist: [[f32; 3]; HIST],
+    flow: f32,
+    last: Option<f64>,
+    hist_at: f64,
+}
+
+impl MusicTrack {
+    /// Musique de cette image : niveaux du moment, complétés par l'historique et le chemin parcouru.
+    pub fn step(&mut self, now: f64, mut m: Music) -> Music {
+        let dt = self.last.map_or(0.0, |l| (now - l).clamp(0.0, 0.25)) as f32;
+        self.last = Some(now);
+        self.flow = (self.flow + m.level.clamp(0.0, 1.0) * dt).rem_euclid(4096.0);
+        if now - self.hist_at >= 1.0 / HIST_RATE {
+            // Pas de rattrapage après une pause : un seul cran.
+            self.hist_at = now;
+            self.hist.rotate_right(1);
+            self.hist[0] = m.bands;
+        }
+        m.hist = self.hist;
+        m.flow = self.flow;
+        m
+    }
 }
 
 /// Couleur d'une LED dans un scénario : groupe `g` sur `n`, position `u` (0-1) le long de son
@@ -2575,10 +2883,48 @@ fn scenario_color(
     id: u32,
     t: f32,
     secs: f32,
-    level: f32,
+    m: &Music,
+    // Bandeau : son numéro (pour son hasard à lui), sa place parmi ceux de son groupe (0-1),
+    // son nombre de LEDs.
+    (strip, sf, len): (u32, f32, usize),
 ) -> [f32; 3] {
     use std::f32::consts::{PI, TAU};
-    let gf = g as f32;
+    let level = m.level;
+    // Bandeaux d'un groupe décalés : chacun avance un peu sur le suivant, et a son hasard.
+    let spread = sc.spread.clamp(0.0, 1.0);
+    let gf = g as f32 + spread * sf;
+    let gs = if spread > 0.0 { strip.wrapping_add(7919) } else { g as u32 };
+    // Position en LEDs, et couleur tirée au hasard (teinte, ou point de la palette).
+    let px = u * len.max(2).saturating_sub(1) as f32;
+    let rc = |k: u32| if palette == Palette::Auto { hue(hash01(k, 1, 41)) } else { palette.at(hash01(k, 1, 41)) };
+    let gauss = |d: f32, w: f32| (-(d / w.max(1e-4)).powi(2)).exp();
+    let tri = |x: f32| 1.0 - (2.0 * x.rem_euclid(1.0) - 1.0).abs();
+    let lit = |a: [f32; 3], b: [f32; 3]| [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])];
+    let add = |a: [f32; 3], b: [f32; 3]| [(a[0] + b[0]).min(255.0), (a[1] + b[1]).min(255.0), (a[2] + b[2]).min(255.0)];
+    let mix = |a: [f32; 3], b: [f32; 3], f: f32| [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f];
+    let cyc = |x: f32| (x.floor() as i64).rem_euclid(1 << 20) as u32;
+    // Graves, médiums et aigus il y a `age` crans d'historique (0 : maintenant). Sans son écouté
+    // (tempo tapé), le tempo en tient lieu : graves sur le temps, médiums à contretemps, aigus en croches.
+    let heard = m.bands[1] > 0.005 || m.bands[2] > 0.005 || m.hist.iter().any(|b| b[1] > 0.005 || b[2] > 0.005);
+    let spec = |age: f32| -> [f32; 3] {
+        if heard {
+            let a = age.clamp(0.0, (HIST - 1) as f32);
+            let (i, f) = (a as usize, a.fract());
+            let (x, y) = (if a < 1.0 { m.bands } else { m.hist[i] }, m.hist[(i + 1).min(HIST - 1)]);
+            [x[0] + (y[0] - x[0]) * f, x[1] + (y[1] - x[1]) * f, x[2] + (y[2] - x[2]) * f]
+        } else {
+            let tb = t - age / HIST_RATE as f32 * 2.0;
+            [(-tb.rem_euclid(1.0) * 4.0).exp(), 0.6 * (-(tb + 0.5).rem_euclid(1.0) * 5.0).exp(), 0.45 * (-(tb * 2.0).rem_euclid(1.0) * 6.0).exp()]
+        }
+    };
+    let now3 = spec(0.0);
+    // Force du son à la place `x` du spectre (0 : graves, 1 : aigus).
+    let band_at = |b: [f32; 3], x: f32| {
+        let x = x.clamp(0.0, 1.0) * 2.0;
+        if x < 1.0 { b[0] + (b[1] - b[0]) * x } else { b[1] + (b[2] - b[1]) * (x - 1.0) }
+    };
+    // Couleurs des graves, des médiums et des aigus.
+    let tones: [[f32; 3]; 3] = if palette == Palette::Auto { [[255.0, 30.0, 0.0], [0.0, 255.0, 60.0], [20.0, 60.0, 255.0]] } else { [palette.at(0.0), palette.at(0.5), palette.at(1.0)] };
     let nf = n.max(1) as f32;
     let auto = palette == Palette::Auto;
     // Couleur du groupe : la sienne, ou sa place dans le dégradé de la palette.
@@ -2599,6 +2945,13 @@ fn scenario_color(
         a + (b - a) * f
     };
     let idx = id & 0xFFFF;
+    // Bruit lisse à deux dimensions : le long du bandeau, et dans le temps.
+    let cloud = |x: f32, y: f32, seed: u32| {
+        let (xi, xf) = (x.floor(), x - x.floor());
+        let xf = xf * xf * (3.0 - 2.0 * xf);
+        let row = |k: f32| smooth(seed.wrapping_add((xi + k) as i32 as u32).wrapping_mul(2_654_435_761), y);
+        row(0.0) + (row(1.0) - row(0.0)) * xf
+    };
     // Éclat bref : montée rapide juste avant `c`, puis retombée.
     let pulse = |x: f32, c: f32, a: f32| {
         if x >= c {
@@ -2726,10 +3079,10 @@ fn scenario_color(
             // Une onde par groupe et par paire de temps, depuis un point au hasard.
             let cycle = (t / 2.0).floor() as u32;
             let age = (t / 2.0).fract();
-            let centre = hash01(g as u32, cycle, 4);
+            let centre = hash01(gs, cycle, 4);
             let ring = ((u - centre).abs() - age * 0.8) / (0.045 * sz);
             let b = (-ring * ring).exp() * (1.0 - age);
-            scale(col(hash01(g as u32, cycle, 8)), b)
+            scale(col(hash01(gs, cycle, 8)), b)
         }
         ScenarioKind::Plasma => {
             let s = secs * spd;
@@ -2743,7 +3096,7 @@ fn scenario_color(
             let balls = count(3.0);
             for k in 0..balls {
                 let period = (1.1 + 0.35 * k as f32) / spd;
-                let ph = (secs / period + hash01(g as u32, k, 2)).fract();
+                let ph = (secs / period + hash01(gs, k, 2)).fract();
                 let h = 4.0 * ph * (1.0 - ph);
                 let b = (-((u - h) / (0.035 * sz)).powi(2)).exp();
                 let c = scale(col(k as f32 / balls as f32 + gf * 0.1), b);
@@ -2758,7 +3111,7 @@ fn scenario_color(
             let mut best = 0.0f32;
             let len = 0.15 * sz;
             for k in 0..count(3.0) {
-                let pos = 1.0 - (secs * 0.6 * spd + hash01(g as u32, k, 3)).fract() * 1.2;
+                let pos = 1.0 - (secs * 0.6 * spd + hash01(gs, k, 3)).fract() * 1.2;
                 let d = u - pos;
                 if (0.0..len).contains(&d) {
                     best = best.max((1.0 - d / len).powi(2));
@@ -2771,10 +3124,10 @@ fn scenario_color(
             // De temps en temps, un groupe s'éclaire en quelques coups rapides.
             let slot = (secs * 1.5 * spd).floor() as u32;
             let inside = (secs * 1.5 * spd).fract();
-            if hash01(g as u32, slot, 9) > 0.3 * dn || inside > 0.35 {
+            if hash01(gs, slot, 9) > 0.3 * dn || inside > 0.35 {
                 return [0.0; 3];
             }
-            let strike = hash01(g as u32, (secs * 25.0) as u32, 10) < 0.55;
+            let strike = hash01(gs, (secs * 25.0) as u32, 10) < 0.55;
             if strike { if auto { [210.0, 220.0, 255.0] } else { pal } } else { [0.0; 3] }
         }
         ScenarioKind::Strobe => {
@@ -2803,6 +3156,430 @@ fn scenario_color(
                 [255.0, 250.0, 240.0]
             };
             scale(c, mag * twinkle)
+        }
+        ScenarioKind::Wipe => {
+            let x = t * 0.5 - gf / nf * 0.5;
+            let k = cyc(x);
+            if u <= x.rem_euclid(1.0) * 1.05 { rc(k) } else { rc(k.wrapping_sub(1)) }
+        }
+        ScenarioKind::Dissolve => {
+            let x = t * 0.25 - gf / nf * 0.25;
+            let (k, f) = (cyc(x), x.rem_euclid(1.0));
+            let thr = hash01(id, k, 42);
+            // Première moitié : de plus en plus de LEDs ; seconde : elles s'éteignent.
+            let limit = if f < 0.5 { f * 2.0 } else { 2.0 - f * 2.0 } * dn.min(1.5);
+            scale(col(hash01(id, k, 43) * 0.25 + k as f32 * 0.13), (limit - thr) * 8.0)
+        }
+        ScenarioKind::Running => {
+            let b = (0.5 + 0.5 * ((px / (8.0 * sz) - t * 0.5 + gf * 0.25) * TAU).sin()).powi(2);
+            scale(col(gf / nf * 0.5 + t * 0.02), b)
+        }
+        ScenarioKind::Saw => {
+            let x = (px / (12.0 * sz) - t * 0.5 + gf * 0.3).rem_euclid(1.0);
+            scale(col(gf / nf * 0.5 + t * 0.02), x * x)
+        }
+        ScenarioKind::Chase => {
+            let back = scale(col(u * 0.3 + gf * 0.1 + t * 0.02), 0.22);
+            let d = (t * 0.25 + gf * 0.21 - u).rem_euclid(1.0);
+            let w = (0.15 * sz).min(0.9);
+            if d < 0.012 {
+                [255.0; 3]
+            } else if d < w {
+                scale(col(t * 0.05 + 0.5 + gf * 0.1), 1.0 - d / w * 0.6)
+            } else {
+                back
+            }
+        }
+        ScenarioKind::Colorloop => col(t * 0.05 + gf / nf * 0.15),
+        ScenarioKind::Dynamic => {
+            let x = t * 0.5 + hash01(id, 2, 44) * 0.5;
+            let (k, f) = (cyc(x), x.rem_euclid(1.0));
+            let seed = id.wrapping_mul(31);
+            mix(rc(seed.wrapping_add(k)), rc(seed.wrapping_add(k + 1)), ((f - 0.6) / 0.4).clamp(0.0, 1.0))
+        }
+        ScenarioKind::Android => {
+            let start = t * 0.25 + gf * 0.1;
+            let length = ((0.15 + 0.55 * tri(t * 0.125)) * sz).min(0.95);
+            let d = (u - start).rem_euclid(1.0);
+            scale(col(gf / nf * 0.5 + t * 0.02), ((length - d) * 40.0).min(d * 40.0 + 0.2))
+        }
+        ScenarioKind::Aurora => {
+            let s = secs * spd;
+            let veils: [[f32; 3]; 3] = [[30.0, 255.0, 110.0], [0.0, 190.0, 200.0], [150.0, 60.0, 255.0]];
+            let mut out = [0.0f32; 3];
+            for (k, veil) in veils.iter().enumerate() {
+                let kf = k as f32;
+                let centre = 0.5 + 0.45 * (s * (0.11 + 0.07 * kf) + kf * 2.1 + gs as f32 * 1.7 + gf * 0.6).sin();
+                let amp = 0.55 + 0.45 * (s * 0.3 + kf * 1.9 + gf).sin();
+                let c = if auto { *veil } else { palette.at(kf / 2.0) };
+                out = add(out, scale(c, gauss(u - centre, (0.18 + 0.08 * kf) * sz) * amp));
+            }
+            out
+        }
+        ScenarioKind::Pacifica => {
+            let s = secs * spd;
+            let x = u / sz;
+            let v = ((x * 5.0 + s * 0.6 + gf * 0.7).sin() + (x * 9.0 - s * 0.9 + gf * 1.3).sin() + (x * 14.0 + s * 1.4).sin() + (x * 2.5 - s * 0.35 + gf).sin())
+                / 8.0
+                + 0.5;
+            let water = if auto { mix([0.0, 14.0, 70.0], [0.0, 170.0, 175.0], v) } else { palette.at(v) };
+            // Écume sur les crêtes.
+            add(water, [255.0 * ((v - 0.8) * 5.0).clamp(0.0, 1.0); 3].map(|w| w * 0.7))
+        }
+        ScenarioKind::Pride => {
+            let s = secs * spd;
+            let h = u * 0.6 / sz + gf * 0.1 + (s * 0.4).sin() * 0.3 + s * 0.05;
+            let b = 0.3 + 0.7 * (0.5 + 0.5 * (u * 12.0 / sz - s * 2.3 + (s * 0.7).sin() * 3.0 + gf).sin()).powi(2);
+            scale(col(h), b)
+        }
+        ScenarioKind::Juggle => {
+            let dots = count(6.0);
+            let mut out = [0.0f32; 3];
+            for k in 0..dots {
+                let kf = k as f32;
+                let pos = 0.5 + 0.5 * (t * (0.35 + 0.11 * kf) + kf * 1.3 + gf * 0.4).sin();
+                out = lit(out, scale(col(kf / dots as f32 + t * 0.01), gauss(u - pos, 0.03 * sz)));
+            }
+            out
+        }
+        ScenarioKind::Sinelon => {
+            // Le point et ses positions d'un instant plus tôt : la traîne.
+            let mut b = 0.0f32;
+            for j in 0..8 {
+                let pos = 0.5 + 0.5 * ((t - j as f32 * 0.045) * 0.8 + gf * 0.5).sin();
+                b = b.max(gauss(u - pos, 0.025 * sz) * (1.0 - j as f32 / 8.0).powi(2));
+            }
+            scale(col(t * 0.06 + gf / nf * 0.5), b)
+        }
+        ScenarioKind::Bpm => {
+            let beat = (-(t - gf * 0.25).rem_euclid(1.0) * 3.0).exp();
+            scale(col(u * 0.6 / sz + gf * 0.1 + t * 0.03), 0.22 + 0.78 * beat)
+        }
+        ScenarioKind::Fireworks => {
+            let mut out = [0.0f32; 3];
+            for k in 0..count(2.0) {
+                let x = t * 0.5 + hash01(strip, k, 50) * 7.0;
+                let (c, f) = (cyc(x), x.rem_euclid(1.0));
+                let centre = 0.15 + 0.7 * hash01(strip.wrapping_mul(77).wrapping_add(k), c, 51);
+                let d = (u - centre).abs();
+                let radius = (1.0 - (1.0 - f).powi(3)) * 0.25 * sz;
+                // Éclair au départ, puis les étincelles s'écartent et crépitent en s'éteignant.
+                let sparks = if d < radius { 0.35 + 0.65 * hash01(id, (secs * 20.0) as u32, 52 + k) } else { 0.0 };
+                let flash = if f < 0.07 { gauss(d, 0.03 * sz) } else { 0.0 };
+                let colour = rc(strip.wrapping_mul(13).wrapping_add(c * 7 + k));
+                out = lit(out, lit(scale(colour, sparks * (1.0 - f).powi(2)), [255.0 * flash; 3]));
+            }
+            out
+        }
+        ScenarioKind::Popcorn => {
+            let mut out = [0.0f32; 3];
+            for k in 0..count(3.0) {
+                let x = secs * spd / (1.4 + 0.5 * hash01(strip, k, 53)) + hash01(strip, k, 54);
+                let (c, f) = (cyc(x), x.rem_euclid(1.0));
+                let top = 0.3 + 0.7 * hash01(strip.wrapping_add(k * 97), c, 55);
+                out = lit(out, scale(rc(strip.wrapping_mul(5).wrapping_add(c * 3 + k)), gauss(u - top * 4.0 * f * (1.0 - f), 0.03 * sz)));
+            }
+            out
+        }
+        ScenarioKind::Drip => {
+            let x = t * 0.25 + hash01(strip, 0, 56) * 5.0;
+            let f = x.rem_euclid(1.0);
+            let water = if auto { [70.0, 160.0, 255.0] } else { pal };
+            let b = if f < 0.4 {
+                // La goutte gonfle en haut.
+                gauss(u - 1.0, 0.05 * sz * (f / 0.4)) * (f / 0.4)
+            } else if f < 0.8 {
+                // Elle tombe de plus en plus vite, une petite traîne au-dessus.
+                let pos = 1.0 - ((f - 0.4) / 0.4).powi(2);
+                let d = u - pos;
+                if d >= 0.0 { gauss(d, 0.07 * sz) } else { gauss(d, 0.025 * sz) }
+            } else {
+                // Éclaboussure en bas.
+                let a = (f - 0.8) / 0.2;
+                gauss(u, (0.03 + 0.12 * a) * sz) * (1.0 - a)
+            };
+            scale(water, b)
+        }
+        ScenarioKind::Candle => {
+            let s = secs * spd;
+            let flame = 0.45 + 0.55 * smooth(strip.wrapping_add(7), s * 6.0) * (0.5 + 0.5 * smooth(strip.wrapping_add(9), s * 2.3));
+            let flicker = 0.85 + 0.15 * smooth(id, s * 9.0);
+            scale(if auto { [255.0, 147.0, 41.0] } else { pal }, flame * flicker)
+        }
+        ScenarioKind::Glitter => {
+            if hash01(id, (secs * 30.0) as u32, 57) < 0.03 * dn {
+                [255.0; 3]
+            } else {
+                scale(col(u * 0.5 / sz + gf * 0.1 - t * 0.1), 0.75)
+            }
+        }
+        ScenarioKind::Police => {
+            let d = (u - t * 0.5 + gf * 0.5).rem_euclid(1.0);
+            let w = (0.25 * sz).min(0.5);
+            let on = (t * 4.0).rem_euclid(1.0) < 0.6;
+            let (a, b) = if auto { ([255.0, 0.0, 0.0], [0.0, 30.0, 255.0]) } else { (palette.at(0.0), palette.at(1.0)) };
+            if !on {
+                [0.0; 3]
+            } else if d < w {
+                a
+            } else if (0.5..0.5 + w).contains(&d) {
+                b
+            } else {
+                [0.0; 3]
+            }
+        }
+        ScenarioKind::Tetris => {
+            let bricks = ((6.0 / sz).round() as u32).clamp(2, 24);
+            let bf = bricks as f32;
+            let x = t * 0.5 + hash01(strip, 0, 58) * (bf + 2.0);
+            let (round, y) = (cyc(x / (bf + 2.0)), x.rem_euclid(bf + 2.0));
+            let (falling, f) = (y.floor() as u32, y.fract());
+            let brick = ((u * bf) as u32).min(bricks - 1);
+            let colour = |b: u32| rc(strip.wrapping_mul(17).wrapping_add(round * 31 + b));
+            if falling >= bricks {
+                // Tout est empilé : la pile s'efface.
+                scale(colour(brick), 1.0 - (y - bf) / 2.0)
+            } else if brick < falling {
+                colour(brick)
+            } else {
+                // La brique qui tombe, du haut jusqu'au sommet de la pile.
+                let bottom = 1.0 - f * (1.0 - falling as f32 / bf);
+                if u >= bottom && u < bottom + 1.0 / bf { colour(falling) } else { [0.0; 3] }
+            }
+        }
+        ScenarioKind::Sunrise => {
+            let heat = (tri(t / 32.0 - gf / nf * 0.05) * 1.9 - u).clamp(0.0, 1.0);
+            let c = if auto { Palette::Fire.at(heat) } else { palette.at(heat) };
+            scale(c, heat.powf(0.7))
+        }
+        ScenarioKind::Eyes => {
+            let x = secs * spd * 0.25 + hash01(strip, 0, 59);
+            let (c, f) = (cyc(x), x.rem_euclid(1.0));
+            if hash01(strip, c, 60) > 0.6 * dn {
+                return [0.0; 3];
+            }
+            let centre = 0.1 + 0.8 * hash01(strip, c, 61);
+            let eyes = gauss(u - centre - 0.03 * sz, 0.012 * sz).max(gauss(u - centre + 0.03 * sz, 0.012 * sz));
+            // Apparition, un clignement au milieu, disparition.
+            let blink = if (0.48..0.53).contains(&f) { 0.0 } else { 1.0 };
+            let fade = (f / 0.1).min((1.0 - f) / 0.15).clamp(0.0, 1.0);
+            scale(if auto { [255.0, 25.0, 0.0] } else { pal }, eyes * blink * fade)
+        }
+        ScenarioKind::Flow => {
+            let v = (u - 0.5).abs() * 6.0 / sz - t * 0.2 + gf * 0.2;
+            let (zone, f) = (cyc(v + 4096.0), v.rem_euclid(1.0));
+            // Bord fondu entre deux zones.
+            mix(col((zone.wrapping_sub(1)) as f32 * 0.19), col(zone as f32 * 0.19), (f / 0.15).min(1.0))
+        }
+        ScenarioKind::Washer => {
+            let turn = (t * 0.125 * TAU).sin() * 2.0;
+            let b = 0.3 + 0.7 * (0.5 + 0.5 * ((u * 3.0 / sz + turn * 1.5 + gf * 0.2) * TAU).sin());
+            scale(col(u * 0.4 / sz + turn * 0.3 + gf * 0.1), b)
+        }
+        ScenarioKind::Noise => {
+            let s = secs * spd;
+            let x = u * 4.0 / sz + gf * 1.7;
+            scale(col(cloud(x, s * 0.5, 62) * 1.2 + s * 0.02), 0.35 + 0.65 * cloud(x * 1.5 + 30.0, s * 0.8, 63))
+        }
+        ScenarioKind::Spots => {
+            let spots = count(4.0) as f32;
+            let d = ((u * spots).rem_euclid(1.0) - 0.5).abs();
+            let w = (0.05 + 0.2 * (0.5 + 0.5 * ((t * 0.5 + gf * 0.25) * TAU).sin())) * sz;
+            scale(pal, gauss(d, w))
+        }
+        ScenarioKind::Matrix => {
+            let code = if auto { [0.0, 255.0, 70.0] } else { pal };
+            let trail = 0.35 * sz;
+            let mut out = [0.0f32; 3];
+            for k in 0..count(3.0) {
+                let pos = 1.0 - (secs * spd * (0.3 + 0.5 * hash01(strip, k, 64)) + hash01(strip, k, 65)).rem_euclid(1.0) * (1.0 + trail);
+                let d = u - pos;
+                if (0.0..0.02).contains(&d) {
+                    out = lit(out, mix(code, [255.0; 3], 0.7));
+                } else if (0.0..trail).contains(&d) {
+                    out = lit(out, scale(code, (1.0 - d / trail).powi(2) * (0.55 + 0.45 * hash01(id, (secs * 10.0) as u32, 66))));
+                }
+            }
+            out
+        }
+        ScenarioKind::BeatWaves => {
+            let d = (u - 0.5).abs() * 2.0;
+            // Une onde par temps, partie du milieu ; le son gonfle le cœur.
+            let wave = (-(t - d * 0.9 / sz - gf * 0.1).rem_euclid(1.0) * 4.0).exp();
+            scale(col(d * 0.4 + t * 0.03 + gf / nf * 0.2), wave.max(level * (1.0 - d)))
+        }
+        ScenarioKind::Spotlights => {
+            let mut out = [0.0f32; 3];
+            for k in 0..count(4.0) {
+                let pos = tri(hash01(strip, k, 67) + secs * spd * (hash01(strip, k, 68) - 0.5) * 0.3);
+                let w = (0.05 + 0.12 * hash01(strip, k, 69)) * sz;
+                let b = ((w - (u - pos).abs()) / (w * 0.3)).clamp(0.0, 1.0);
+                out = add(out, scale(col(hash01(strip, k, 70) + gf * 0.1), b * 0.8));
+            }
+            out
+        }
+        ScenarioKind::Railway => {
+            let x = tri(t * 0.5 + gf * 0.1);
+            let x = x * x * (3.0 - 2.0 * x);
+            let block = (idx / ((2.0 * sz).round() as u32).max(1)) % 2;
+            let (a, b) = if auto { ([255.0, 0.0, 0.0], [255.0, 150.0, 0.0]) } else { (palette.at(0.1), palette.at(0.9)) };
+            if block == 0 { scale(a, x) } else { scale(b, 1.0 - x) }
+        }
+        ScenarioKind::TriChase => {
+            let x = (u / (0.12 * sz) - t * 0.5 + gf * 0.3).rem_euclid(3.0);
+            col(x.floor() / 3.0 + t * 0.01)
+        }
+        ScenarioKind::Oscillate => {
+            let mut out = [0.0f32; 3];
+            for k in 0..3 {
+                let kf = k as f32;
+                let pos = 0.5 + 0.4 * (t * (0.3 + 0.15 * kf) * PI + kf * 2.0 + gf * 0.3).sin();
+                if (u - pos).abs() < 0.08 * sz {
+                    out = add(out, col(kf / 3.0));
+                }
+            }
+            out
+        }
+        ScenarioKind::StrobeMega => {
+            let f = t.rem_euclid(1.0);
+            if f < 0.4 && (f * 10.0).rem_euclid(1.0) < 0.5 {
+                if auto { [255.0; 3] } else { col(cyc(t) as f32 * 0.17) }
+            } else {
+                [0.0; 3]
+            }
+        }
+        ScenarioKind::Tv => {
+            // Un plan par tranche de temps, de durée inégale : la même lueur partout.
+            let x = secs * spd * 0.7;
+            let k = cyc(x + smooth(3, x * 0.5) * 2.0);
+            let b = (0.35 + 0.65 * hash01(k, 2, 71)) * (0.88 + 0.12 * smooth(5, secs * 9.0));
+            scale(mix(rc(k), [255.0; 3], 0.35), b)
+        }
+        ScenarioKind::FxEnergy => {
+            let mut out = [0.0f32; 3];
+            for k in 0..3 {
+                // Bord fondu au bout de chaque bande.
+                let reach = now3[k] * sz;
+                out = add(out, scale(tones[k], ((reach - u) * 25.0).clamp(0.0, 1.0)));
+            }
+            out
+        }
+        ScenarioKind::FxPower => {
+            let h = now3[0] * sz;
+            let bar = if u <= h { scale(col(u * 0.5 + gf / nf * 0.3), 0.35 + 0.65 * (u / h.max(0.01))) } else { [0.0; 3] };
+            let spark = hash01(id, (secs * 24.0) as u32, 80) < now3[2] * 0.25 * dn;
+            if spark { [255.0; 3] } else { bar }
+        }
+        ScenarioKind::FxMagnitude => {
+            let v = band_at(now3, if n > 1 { gf / (nf - 1.0) } else { 0.5 });
+            scale(col(gf / nf * 0.6 + v * 0.25), v.powf(0.7))
+        }
+        ScenarioKind::FxWavelength => scale(col(u * 0.7 / sz + gf * 0.05), band_at(now3, u).powf(0.8)),
+        ScenarioKind::FxSpectrum => {
+            let mut out = [0.0f32; 3];
+            for k in 0..3 {
+                out = add(out, scale(tones[k], now3[k]));
+            }
+            out
+        }
+        ScenarioKind::FxScroll => {
+            let b = spec((u - 0.5).abs() * 2.0 * (HIST - 1) as f32 * sz.min(1.0) + gf * 0.5);
+            let mut out = [0.0f32; 3];
+            for k in 0..3 {
+                out = add(out, scale(tones[k], b[k].powf(1.3)));
+            }
+            out
+        }
+        ScenarioKind::FxEqualizer => {
+            let v = band_at(now3, if n > 1 { gf / (nf - 1.0) } else { u }) * sz;
+            if n <= 1 {
+                // Un seul groupe : le bandeau lui-même montre le spectre.
+                scale(col(u * 0.7), v)
+            } else if (u - v).abs() < 0.02 && v > 0.05 {
+                [255.0; 3]
+            } else if u < v {
+                col(gf / nf * 0.7 + u * 0.15)
+            } else {
+                [0.0; 3]
+            }
+        }
+        ScenarioKind::FxBlocks => {
+            let blocks = count(6.0);
+            let j = ((u * blocks as f32) as u32).min(blocks - 1);
+            scale(col(j as f32 / blocks as f32 + gf * 0.1), now3[((j + g as u32) % 3) as usize].powf(0.8))
+        }
+        ScenarioKind::FxBar => {
+            let x = t - gf / nf * 0.25;
+            let (k, f) = (cyc(x), x.rem_euclid(1.0));
+            let e = f * f * (3.0 - 2.0 * f);
+            // Aller sur un temps, retour sur le suivant.
+            let on = if k % 2 == 0 { u <= e } else { u >= e };
+            if on { rc(k / 2) } else { [0.0; 3] }
+        }
+        ScenarioKind::FxMultiBar => {
+            let x = t - gf / nf * 0.25;
+            let (k, f) = (cyc(x), x.rem_euclid(1.0));
+            let e = (f * 2.0).min(1.0);
+            let e = e * e * (3.0 - 2.0 * e);
+            let covered = if k % 2 == 0 { u <= e } else { u >= 1.0 - e };
+            if covered { rc(k) } else { rc(k.wrapping_sub(1)) }
+        }
+        ScenarioKind::FxRain => {
+            let len = 0.12 * sz;
+            let mut out = [0.0f32; 3];
+            for k in 0..count(4.0) {
+                let band = (k % 3) as usize;
+                let pos = 1.0 - (secs * spd * (0.35 + 0.2 * band as f32) + hash01(strip, k, 81)).rem_euclid(1.0) * (1.0 + len);
+                let d = u - pos;
+                if (0.0..len).contains(&d) {
+                    out = lit(out, scale(tones[band], (1.0 - d / len).powi(2) * (0.12 + 0.88 * now3[band])));
+                }
+            }
+            out
+        }
+        ScenarioKind::FxStrobe => {
+            let kick = if heard { m.kick } else { now3[0] };
+            if kick > 0.75 {
+                if auto { [255.0; 3] } else { pal }
+            } else if hash01(id, (secs * 30.0) as u32, 82) < now3[2] * 0.15 * dn {
+                tones[2]
+            } else {
+                [0.0; 3]
+            }
+        }
+        ScenarioKind::FxMarching => {
+            let walk = if heard { m.flow } else { t * 0.25 };
+            let b = 0.3 + 0.7 * (0.5 + 0.5 * ((u * 4.0 / sz - walk * 2.0 * spd + gf * 0.3) * TAU).sin());
+            scale(col(u * 0.5 / sz - walk * 0.6 * spd + gf * 0.1), b)
+        }
+        ScenarioKind::FxMelt => {
+            let walk = if heard { m.flow } else { t * 0.25 };
+            scale(col((u - 0.5).abs() * 2.0 / sz - walk * 0.8 * spd + gf * 0.1), 0.3 + 0.7 * now3[0].max(level))
+        }
+        ScenarioKind::FxLava => {
+            let walk = if heard { m.flow } else { t * 0.25 };
+            let y = walk * 0.6 * spd + secs * 0.05;
+            let v = cloud(u * 3.0 / sz + gf * 1.7, y, 83);
+            let blob = ((v - 0.35) * 3.0).clamp(0.0, 1.0);
+            scale(if auto { mix([255.0, 30.0, 0.0], [255.0, 190.0, 0.0], v) } else { palette.at(v) }, 0.12 + 0.88 * blob)
+        }
+        ScenarioKind::FxScan => {
+            let walk = if heard { m.flow } else { t * 0.25 };
+            let pos = tri(walk * 0.5 * spd + gf * 0.13);
+            let c = add(scale(tones[1], 0.4 + 0.6 * now3[1]), scale(tones[2], now3[2]));
+            scale(add(c, scale(tones[0], now3[0])), gauss(u - pos, (0.03 + 0.12 * now3[0]) * sz))
+        }
+        ScenarioKind::FxPixels => {
+            let k = cyc(t);
+            if hash01(id, k, 84) > 0.15 * dn {
+                return [0.0; 3];
+            }
+            scale(rc(id.wrapping_mul(7).wrapping_add(k)), now3[0].max(level * 0.6))
+        }
+        ScenarioKind::FxFire => {
+            let flicker = smooth(id, secs * 7.0 * spd) - 0.5;
+            let heat = ((0.25 + 0.95 * now3[0]) * sz - u + flicker * 0.45).clamp(0.0, 1.0);
+            scale(if auto { Palette::Fire.at(heat) } else { palette.at(heat) }, heat.powf(0.6))
         }
     }
 }
@@ -3521,7 +4298,10 @@ pub fn colors(
                         let (k, f) = fx.map_or((kind, fade), |e| (e.scenario, 1.0));
                         // Palette du groupe, sinon celle de l'effet général.
                         let p = fx.map(|e| e.palette).filter(|&p| p != Palette::Auto).unwrap_or(sc.palette);
-                        scenario_color(tn, k, p, g, n, u, id, t_base * tn.speed, time, music.level).map(|v| v * f)
+                        // Place du bandeau parmi ceux de son groupe (les bandeaux décalés).
+                        let sf = inner.get(l.fixture).map_or(0.0, |&(r, m)| r as f32 / m.max(1) as f32);
+                        let spot = (l.fixture as u32, if fx.is_some() { 0.0 } else { sf }, span);
+                        scenario_color(tn, k, p, g, n, u, id, t_base * tn.speed, time, &music, spot).map(|v| v * f)
                     }
                     None => [0.0; 3],
                 },
@@ -3755,8 +4535,12 @@ pub fn http_json(host: &str, path: &str, body: Option<&Value>, timeout: Duration
     let head = String::from_utf8_lossy(&raw[..split]).to_lowercase();
     let mut body = raw[split + 4..].to_vec();
     let status = head.split_whitespace().nth(1).unwrap_or("");
+    if status == "401" || status == "403" {
+        // WLED verrouillé : réglages protégés par un code PIN (Security & Updates > Settings PIN).
+        bail!("{host} refuse l'accès à {path} : ses réglages sont protégés par un code PIN. Ouvrez l'interface de WLED, saisissez le code (ou retirez-le dans Config > Security), puis réessayez");
+    }
     if !status.starts_with('2') {
-        bail!("{host} : erreur HTTP {status}");
+        bail!("{host} : erreur HTTP {status} sur {path}");
     }
     if head.contains("transfer-encoding: chunked") {
         body = dechunk(&body);
@@ -3828,25 +4612,37 @@ pub struct WledInfo {
     /// Pin et longueur de chaque sortie configurée.
     pub outputs: Vec<(Option<u8>, u64)>,
     pub order: Option<usize>,
+    /// Fabricant annoncé (« WLED », ou la marque d'un contrôleur vendu avec WLED) et produit.
+    pub brand: String,
+    pub product: String,
+    /// Les sorties n'ont pas pu être lues (le contrôleur répond, mais pas sa configuration) : pourquoi.
+    pub cfg_error: Option<String>,
 }
 
 impl WledInfo {
     pub fn summary(&self) -> String {
-        format!(
-            "{} · WLED {} · {} · {} LEDs sur {} sortie(s)",
-            self.name,
-            self.version,
-            self.arch,
-            self.leds,
-            self.outputs.len()
-        )
+        let base = format!("{} · WLED {} · {} · {} LEDs sur {} sortie(s)", self.name, self.version, self.arch, self.leds, self.outputs.len());
+        match &self.cfg_error {
+            Some(e) => format!("{base} — sorties et pins non lues : {e}"),
+            None => base,
+        }
     }
 }
 
 pub fn read_controller(host: &str) -> Result<WledInfo> {
     let t = Duration::from_secs(4);
     let info = http_json(host, "/json/info", None, t)?;
-    let cfg = http_json(host, "/json/cfg", None, t).unwrap_or(Value::Null);
+    read_controller_with(host, &info)
+}
+
+/// Suite de la lecture, une fois `/json/info` reçu.
+fn read_controller_with(host: &str, info: &Value) -> Result<WledInfo> {
+    let t = Duration::from_secs(4);
+    let (cfg, cfg_error) = match http_json(host, "/json/cfg", None, t) {
+        Ok(v) if v["hw"]["led"]["ins"].is_array() => (v, None),
+        Ok(v) => (v, Some("la configuration reçue ne contient pas de sorties LED".to_owned())),
+        Err(e) => (Value::Null, Some(format!("{e:#}"))),
+    };
     let ins = cfg["hw"]["led"]["ins"].as_array().cloned().unwrap_or_default();
     Ok(WledInfo {
         name: info["name"].as_str().unwrap_or("WLED").to_owned(),
@@ -3858,7 +4654,79 @@ pub fn read_controller(host: &str) -> Result<WledInfo> {
             .map(|i| (i["pin"][0].as_u64().and_then(|p| u8::try_from(p).ok()), i["len"].as_u64().unwrap_or(0)))
             .collect(),
         order: ins.first().and_then(|i| i["order"].as_u64()).map(|o| (o & 15) as usize).filter(|o| *o < ORDERS.len()),
+        brand: info["brand"].as_str().unwrap_or("WLED").to_owned(),
+        product: info["product"].as_str().unwrap_or("").to_owned(),
+        cfg_error,
     })
+}
+
+// ---------------------------------------------------------------- recherche sur le réseau
+
+/// Recherche des contrôleurs WLED (ESP32, Gledopto…) du réseau local : avancement et trouvailles.
+#[derive(Default)]
+pub struct Scan {
+    pub running: bool,
+    /// Adresses essayées, sur combien.
+    pub done: usize,
+    pub total: usize,
+    /// Contrôleurs trouvés : adresse IP et ce qu'ils disent d'eux.
+    pub found: Vec<(Ipv4Addr, WledInfo)>,
+    /// Réseau parcouru (« 192.168.1.x »), ou ce qui a empêché la recherche.
+    pub note: String,
+}
+
+/// Les 254 adresses du réseau de `ip` (masque /24, celui des box), sans `ip` elle-même.
+pub fn subnet_hosts(ip: Ipv4Addr) -> Vec<Ipv4Addr> {
+    let [a, b, c, own] = ip.octets();
+    (1..=254).filter(|d| *d != own).map(|d| Ipv4Addr::new(a, b, c, d)).collect()
+}
+
+/// `/json/info` est-il celui d'un WLED ? (Un Gledopto est un ESP32 livré avec WLED.)
+fn is_wled(info: &Value) -> bool {
+    info["ver"].is_string() && info["leds"].is_object()
+}
+
+/// Essaie une adresse : un WLED y répond-il ? Rapide quand il n'y a personne.
+fn probe_wled(ip: Ipv4Addr, port: u16) -> Option<WledInfo> {
+    let host = format!("{ip}:{port}");
+    TcpStream::connect_timeout(&SocketAddr::from((ip, port)), Duration::from_millis(600)).ok()?;
+    let info = http_json(&host, "/json/info", None, Duration::from_millis(2500)).ok()?;
+    if !is_wled(&info) {
+        return None;
+    }
+    read_controller_with(&host, &info).ok()
+}
+
+/// Parcourt `hosts` (toutes les adresses à la fois, par paquets) et range les WLED trouvés
+/// dans `scan`, au fur et à mesure. Bloque jusqu'à la fin : à lancer dans un fil.
+pub fn scan_wled(hosts: Vec<Ipv4Addr>, port: u16, scan: &Arc<Mutex<Scan>>) {
+    {
+        let mut s = scan.lock().unwrap();
+        s.running = true;
+        s.done = 0;
+        s.total = hosts.len();
+        s.found.clear();
+    }
+    let queue = Arc::new(Mutex::new(hosts));
+    let workers: Vec<_> = (0..64)
+        .map(|_| {
+            let (queue, scan) = (queue.clone(), scan.clone());
+            std::thread::spawn(move || loop {
+                let Some(ip) = queue.lock().unwrap().pop() else { break };
+                let hit = probe_wled(ip, port);
+                let mut s = scan.lock().unwrap();
+                s.done += 1;
+                if let Some(info) = hit {
+                    s.found.push((ip, info));
+                    s.found.sort_by_key(|f| f.0);
+                }
+            })
+        })
+        .collect();
+    for w in workers {
+        let _ = w.join();
+    }
+    scan.lock().unwrap().running = false;
 }
 
 /// Écrit les sorties dans WLED, redémarre le contrôleur, puis crée un segment par élément.
@@ -3979,7 +4847,7 @@ mod tests {
                     for g in 0..4 {
                         for i in 0..30u32 {
                             let u = i as f32 / 29.0;
-                            let c = scenario_color(&sc.tune, kind, palette, g, 4, u, (g as u32) << 16 | i, secs * 2.0, secs, 0.5);
+                            let c = scenario_color(&sc.tune, kind, palette, g, 4, u, (g as u32) << 16 | i, secs * 2.0, secs, &Music { level: 0.5, ..Music::default() }, (g as u32, 0.0, 30));
                             assert!(c.iter().all(|v| v.is_finite() && (-0.01..=255.01).contains(v)), "{} / {} : {c:?}", kind.name(), palette.name());
                             lit |= c.iter().any(|&v| v > 20.0);
                         }
@@ -3989,7 +4857,7 @@ mod tests {
             }
         }
         // L'enchaînement au hasard ne tire jamais le stroboscope ni les éclairs.
-        assert!(ScenarioKind::ALL.iter().filter(|k| k.harsh()).count() == 2);
+        assert!(ScenarioKind::ALL.iter().filter(|k| k.harsh()).count() == 5);
     }
 
     #[test]
@@ -4012,7 +4880,7 @@ mod tests {
         s.fixtures[2].group = 0;
         let leds = s.leds();
         let lit = (0..40).any(|k| {
-            let music = Music { beat: k as f32 * 0.25, level: 0.8, env: 0.5, kick: 0.8 };
+            let music = Music { beat: k as f32 * 0.25, level: 0.8, env: 0.5, kick: 0.8, ..Music::default() };
             colors(&s, &leds, &VideoIn::default(), k as f32 * 0.25, 1.0, None, music).iter().any(|c| c.iter().any(|&v| v > 0))
         });
         assert!(lit, "le scénario doit allumer des LEDs sans groupe");
@@ -4132,6 +5000,70 @@ mod tests {
         let per_strip: std::collections::HashSet<[u8; 3]> = c.chunks(5).map(|k| k[0]).collect();
         assert_eq!(per_strip.len(), 4, "{per_strip:?}");
         assert_eq!(inner_slots(&s), vec![(0, 4), (1, 4), (2, 4), (3, 4)]);
+    }
+
+    #[test]
+    fn scan_finds_a_wled_and_skips_other_servers() {
+        // Deux serveurs sur 127.0.0.1 et 127.0.0.2 (même port) : un WLED, et une box qui répond autre chose.
+        let serve = |ip: Ipv4Addr, port: u16, wled: bool| {
+            let l = std::net::TcpListener::bind((ip, port)).unwrap();
+            let port = l.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                for mut c in l.incoming().flatten() {
+                    let mut buf = [0u8; 1024];
+                    let n = c.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let body = if !wled {
+                        r#"{"router":true}"#.to_owned()
+                    } else if req.contains("/json/info") {
+                        r#"{"ver":"0.15.0","name":"Gledopto salon","brand":"WLED","product":"FOSS","arch":"esp32","leds":{"count":120}}"#.to_owned()
+                    } else {
+                        r#"{"hw":{"led":{"ins":[{"pin":[16],"len":120,"order":0}]}}}"#.to_owned()
+                    };
+                    let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                }
+            });
+            port
+        };
+        let port = serve(Ipv4Addr::new(127, 0, 0, 1), 0, true);
+        // macOS n'a que 127.0.0.1 en boucle locale : le second serveur est facultatif.
+        let other = Ipv4Addr::new(127, 0, 0, 2);
+        if std::net::TcpListener::bind((other, 0)).is_ok() {
+            serve(other, port, false);
+        }
+        let scan = Arc::new(Mutex::new(Scan::default()));
+        scan_wled(vec![Ipv4Addr::new(127, 0, 0, 1), other], port, &scan);
+        let s = scan.lock().unwrap();
+        assert!(!s.running && s.done == 2);
+        assert_eq!(s.found.len(), 1);
+        let (ip, info) = &s.found[0];
+        assert_eq!((ip.to_string().as_str(), info.name.as_str(), info.leds, info.outputs.clone()), ("127.0.0.1", "Gledopto salon", 120, vec![(Some(16), 120)]));
+        assert_eq!(subnet_hosts(Ipv4Addr::new(192, 168, 1, 20)).len(), 253);
+    }
+
+    #[test]
+    fn sound_effects_follow_the_bands_and_their_history() {
+        // Historique : un coup de graves il y a quelques crans se retrouve à sa place.
+        let mut track = MusicTrack::default();
+        let mut m = Music::default();
+        for k in 0..20 {
+            let bands = if k == 10 { [1.0, 0.2, 0.0] } else { [0.0, 0.2, 0.0] };
+            // Un peu plus lent que la cadence de l'historique : chaque image y laisse un cran.
+            m = track.step(1.0 + k as f64 * 1.2 / HIST_RATE, Music { level: 0.5, bands, ..Music::default() });
+        }
+        assert_eq!(m.hist[9], [1.0, 0.2, 0.0]);
+        assert!(m.flow > 0.3 && m.flow < 0.5);
+        // Énergie : des graves forts allument le bandeau en rouge, le silence l'éteint.
+        let tune = Tune::default();
+        let at = |m: &Music, kind, u| scenario_color(&tune, kind, Palette::Auto, 0, 3, u, 5, 0.3, 0.3, m, (0, 0.0, 30));
+        let loud = Music { level: 0.9, bands: [0.9, 0.05, 0.02], hist: [[0.9, 0.05, 0.02]; HIST], ..Music::default() };
+        let quiet = Music { bands: [0.0, 0.01, 0.0], hist: [[0.0, 0.01, 0.0]; HIST], ..Music::default() };
+        let c = at(&loud, ScenarioKind::FxEnergy, 0.5);
+        assert!(c[0] > 200.0 && c[2] < 30.0, "{c:?}");
+        assert!(at(&quiet, ScenarioKind::FxEnergy, 0.5).iter().all(|v| *v < 5.0));
+        // Égaliseur : la colonne des graves (premier groupe) monte, celle des aigus reste basse.
+        let col = |g| scenario_color(&tune, ScenarioKind::FxEqualizer, Palette::Auto, g, 3, 0.5, 5, 0.3, 0.3, &loud, (0, 0.0, 30));
+        assert!(col(0).iter().any(|v| *v > 100.0) && col(2).iter().all(|v| *v < 5.0));
     }
 
     #[test]

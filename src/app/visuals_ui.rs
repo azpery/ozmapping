@@ -255,7 +255,25 @@ impl OzApp {
         fx_slider(ui, "Yeux (brun, vert, bleu, gris)", &mut f.eyes, 0.0..=1.0, d.eyes);
         fx_slider(ui, "Sourcils (blond, roux, châtain, noir)", &mut f.hair_color, 0.0..=1.0, d.hair_color);
 
+        title(ui, "Cheveux et barbe");
+        ui.horizontal_wrapped(|ui| {
+            for h in crate::face::Hair::ALL {
+                ui.selectable_value(&mut f.hair, h, h.label());
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for b in crate::face::Beard::ALL {
+                ui.selectable_value(&mut f.beard, b, b.label()).on_hover_text(match b {
+                    crate::face::Beard::Own => "La barbe de la photo, telle quelle (aucune sans photo)",
+                    crate::face::Beard::Shaved => "La barbe de la photo est recouverte de peau",
+                    _ => "La barbe de la photo est recouverte de peau, puis celle-ci est dessinée en relief",
+                });
+            }
+        });
+        ui.label(egui::RichText::new("Leur couleur est celle des sourcils. Rendus Naturel et Projection seulement.").small().color(TEXT_WEAK));
+
         title(ui, "Mon visage (photo)");
+        let has_photo = photo.is_some() || f.uses_portrait();
         ui.horizontal_wrapped(|ui| {
             if ui
                 .button(with_icon(ic::IMAGE, "Choisir une photo…"))
@@ -264,26 +282,31 @@ impl OzApp {
                 && let Some(path) = rfd::FileDialog::new().add_filter("Image", crate::mask::IMAGE_EXTENSIONS).pick_file()
             {
                 *photo = Some(path);
-                // Une nouvelle photo se cale tout de suite, en trois clics.
+                // Une nouvelle photo se cale tout de suite, en cinq clics.
                 self.face_calib_wanted = true;
             }
-            if photo.is_some()
+            if has_photo
                 && ui
-                    .button(with_icon(ic::EYE, "Caler en 3 clics"))
-                    .on_hover_text("Montrez les deux yeux puis la bouche sur la photo : elle se place toute seule sur le visage")
+                    .button(with_icon(ic::EYE, "Caler en 5 clics"))
+                    .on_hover_text("Montrez les deux yeux, la bouche, le menton et le bord d'une joue sur la photo : elle se place toute seule sur le visage")
                     .clicked()
             {
                 self.face_calib_wanted = true;
             }
-            if photo.is_some() && ui.button("Retirer la photo").clicked() {
+            if has_photo && ui.button("Retirer la photo").clicked() {
                 *photo = None;
+                f.portrait = false;
             }
         });
-        if let Some(path) = photo.as_ref() {
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            ui.label(egui::RichText::new(name).small().color(TEXT_WEAK));
-            if self.layers[sel].face_photo.as_ref().is_some_and(|(p, loaded)| p == path && loaded.is_none()) {
-                ui.label(egui::RichText::new("Photo illisible.").small().color(TEXT_WEAK));
+        if has_photo {
+            if let Some(path) = photo.as_ref() {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                ui.label(egui::RichText::new(name).small().color(TEXT_WEAK));
+                if self.layers[sel].face_photo.as_ref().is_some_and(|(p, loaded)| p == path && loaded.is_none()) {
+                    ui.label(egui::RichText::new("Photo illisible.").small().color(TEXT_WEAK));
+                }
+            } else {
+                ui.label(egui::RichText::new("Portrait fourni avec l'application").small().color(TEXT_WEAK));
             }
             ui.checkbox(&mut f.photo_eyes, "Garder les yeux de la photo").on_hover_text(
                 "Coché : vos yeux, fidèles mais fixes (ils clignent quand même). Décoché : les yeux du modèle, qui \
@@ -301,7 +324,10 @@ impl OzApp {
             fx_slider(ui, "Photo ↑ ↓", &mut f.photo_y, -0.5..=0.5, d.photo_y);
             fx_slider(ui, "Taille du visage dans la photo", &mut f.photo_zoom, 0.05..=1.5, d.photo_zoom);
             fx_slider(ui, "Étirement vertical", &mut f.photo_stretch, 0.5..=1.8, d.photo_stretch);
+            fx_slider(ui, "Largeur du visage (bord des joues)", &mut f.photo_wide, -0.09..=0.25, d.photo_wide);
+            fx_slider(ui, "Longueur du menton", &mut f.photo_chin, -0.09..=0.25, d.photo_chin);
             fx_slider(ui, "Rotation °", &mut f.photo_rot, -45.0..=45.0, d.photo_rot);
+            fx_slider(ui, "Hauteur du front (sans les cheveux)", &mut f.photo_top, 0.1..=0.6, d.photo_top);
             fx_slider(ui, "Présence de la photo", &mut f.photo_mix, 0.0..=1.0, d.photo_mix);
         }
 
@@ -454,11 +480,12 @@ impl OzApp {
         );
     }
 
-    /// Calage de la photo du visage : on montre les deux yeux puis la bouche, la photo se place seule.
+    /// Calage de la photo du visage : on montre les yeux, la bouche, le menton et une joue, la photo se place seule.
     fn face_calib_ui(&mut self, ctx: &egui::Context, sel: usize) {
         let Some(photo) = self.layers[sel].face_photo.as_ref().and_then(|(_, p)| p.as_ref()) else {
             // Photo pas encore chargée (elle l'est à l'image suivante), ou retirée.
-            if self.project.layers[sel].face_photo.is_none() {
+            let layer = &self.project.layers[sel];
+            if layer.face_photo.is_none() && !layer.generator.face.uses_portrait() {
                 (self.face_calib_wanted, self.face_calib) = (false, None);
             }
             return;
@@ -479,10 +506,16 @@ impl OzApp {
         let Some(calib) = &mut self.face_calib else {
             return;
         };
-        const STEPS: [&str; 3] = ["Cliquez au centre d'un œil", "Cliquez au centre de l'autre œil", "Cliquez au milieu de la bouche, entre les lèvres"];
+        const STEPS: [&str; 5] = [
+            "1/5 · Cliquez au centre d'un œil",
+            "2/5 · Cliquez au centre de l'autre œil",
+            "3/5 · Cliquez au milieu de la bouche, entre les lèvres",
+            "4/5 · Cliquez tout en bas du menton (barbe comprise)",
+            "5/5 · Cliquez sur le bord d'une joue, à hauteur de la bouche",
+        ];
         let mut close = false;
         egui::Window::new("Caler la photo sur le visage").collapsible(false).resizable(false).show(ctx, |ui| {
-            ui.label(egui::RichText::new(STEPS[calib.points.len().min(2)]).strong().color(TEXT));
+            ui.label(egui::RichText::new(STEPS[calib.points.len().min(4)]).strong().color(TEXT));
             // La photo tient dans 560 × 520 points.
             let scale = (560.0 / calib.aspect).min(520.0);
             let size = Vec2::new(scale * calib.aspect, scale);
@@ -506,11 +539,11 @@ impl OzApp {
                 close = ui.button("Annuler").clicked();
             });
         });
-        if calib.points.len() >= 3 {
-            let (aspect, p) = (calib.aspect, [calib.points[0], calib.points[1], calib.points[2]]);
+        if calib.points.len() >= 5 {
+            let (aspect, p) = (calib.aspect, &calib.points);
             let face = &mut self.project.layers[sel].generator.face;
             if let Some(marks) = crate::face_mesh::landmarks(&face.identity()) {
-                face.fit_photo(marks, aspect, p[0], p[1], p[2]);
+                face.fit_photo(&marks, aspect, p[0], p[1], p[2], Some((p[3], p[4])));
             }
             close = true;
         }

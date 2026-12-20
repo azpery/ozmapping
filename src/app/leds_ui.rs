@@ -152,6 +152,10 @@ pub(super) struct LedRuntime {
     reads: Arc<Mutex<Vec<(u32, leds::WledInfo)>>>,
     infos: HashMap<u32, String>,
     confirm_push: Option<u32>,
+    /// Recherche des WLED du réseau local (onglet Contrôleurs).
+    scan: Arc<Mutex<leds::Scan>>,
+    /// Historique du son pour les effets sonores (défilement, marche…).
+    music: leds::MusicTrack,
 }
 
 impl Default for LedRuntime {
@@ -212,6 +216,8 @@ impl Default for LedRuntime {
             reads: Arc::new(Mutex::new(Vec::new())),
             infos: HashMap::new(),
             confirm_push: None,
+            scan: Arc::new(Mutex::new(leds::Scan::default())),
+            music: leds::MusicTrack::default(),
         }
     }
 }
@@ -423,12 +429,18 @@ impl OzApp {
                 video.avg.insert(*k, *sm);
                 video.frames.insert(*k, &**g);
             }
+            let pulse = &self.rhythm.pulse;
+            // Sans son écouté (tempo tapé), pas de bandes : les effets sonores suivent le tempo.
+            let bands = if self.rhythm.source.is_sound() { [pulse.bands[0].level, pulse.bands[1].level, pulse.bands[2].level] } else { [0.0; 3] };
             let music = leds::Music {
                 beat: self.rhythm.tempo.beat_at(now) as f32,
-                level: self.rhythm.pulse.level,
-                env: self.rhythm.pulse.env,
-                kick: self.rhythm.pulse.bands[0].env,
+                level: pulse.level,
+                env: pulse.env,
+                kick: pulse.bands[0].env,
+                bands,
+                ..leds::Music::default()
             };
+            let music = self.led.music.step(now, music);
             let colors = leds::colors(&self.project.leds, &self.led.leds, &video, now as f32, level, flash, music);
             if let Some((setup, held)) = &self.led.held {
                 video.main = setup.video_output.min(self.project.outputs.len().max(1) - 1);
@@ -4309,6 +4321,10 @@ impl OzApp {
             .small()
             .color(TEXT_WEAK),
         );
+        // La recherche d'abord : le plus simple pour ne pas chercher les adresses à la main.
+        self.leds_scan_ui(ui);
+        ui.add_space(6.0);
+        theme::section(ui, ic::LIST, "Contrôleurs du projet");
         let jobs = self.led.jobs.lock().unwrap().clone();
         let mut remove = None;
         let n_ctrl = self.project.leds.controllers.len();
@@ -4492,6 +4508,108 @@ impl OzApp {
         self.plugs_ui(ui);
     }
 
+    /// Recherche des contrôleurs WLED (ESP32, Gledopto…) sur le réseau local.
+    fn leds_scan_ui(&mut self, ui: &mut egui::Ui) {
+        theme::section(ui, ic::MAGNIFYING_GLASS, "Chercher sur le réseau");
+        let (running, done, total, found, note) = {
+            let s = self.led.scan.lock().unwrap();
+            (s.running, s.done, s.total, s.found.clone(), s.note.clone())
+        };
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!running, egui::Button::new(with_icon(ic::MAGNIFYING_GLASS, "Chercher les WLED et Gledopto")))
+                .on_hover_text(
+                    "Essaie toutes les adresses du réseau local de cet ordinateur (une vingtaine de secondes) et montre les contrôleurs WLED qui répondent : \
+                     ESP32, Gledopto et autres contrôleurs livrés avec WLED. Un PixLite ne répond pas à cette recherche.",
+                )
+                .clicked()
+            {
+                let scan = self.led.scan.clone();
+                // Réseau de cet ordinateur ; rien à parcourir sans réseau.
+                let own = crate::net::local_ips().into_iter().find_map(|ip| match ip {
+                    std::net::IpAddr::V4(v4) if !v4.is_loopback() => Some(v4),
+                    _ => None,
+                });
+                match own {
+                    Some(ip) => {
+                        let [a, b, c, _] = ip.octets();
+                        {
+                            let mut s = scan.lock().unwrap();
+                            s.note = format!("réseau {a}.{b}.{c}.x");
+                            s.running = true;
+                        }
+                        std::thread::spawn(move || leds::scan_wled(leds::subnet_hosts(ip), 80, &scan));
+                    }
+                    None => scan.lock().unwrap().note = "Erreur : cet ordinateur n'est sur aucun réseau".into(),
+                }
+            }
+            if running {
+                ui.spinner();
+                ui.label(egui::RichText::new(format!("{done} / {total} adresses")).small().color(TEXT_WEAK));
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
+            }
+        });
+        if let Some(e) = note.strip_prefix("Erreur : ") {
+            ui.label(egui::RichText::new(e).small().color(theme::DANGER));
+            return;
+        }
+        if total > 0 && !running {
+            let text = match found.len() {
+                0 => format!("Aucun contrôleur WLED trouvé sur le {note}. Vérifiez qu'ils sont allumés et sur le même réseau (Wi-Fi ou câble) que cet ordinateur."),
+                n => format!("{n} contrôleur(s) trouvé(s) sur le {note}"),
+            };
+            ui.label(egui::RichText::new(text).small().color(if found.is_empty() { WARN } else { TEXT_WEAK }));
+        }
+        for (ip, info) in &found {
+            let host = ip.to_string();
+            let known = self.project.leds.controllers.iter().any(|c| c.host.trim() == host);
+            theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(&info.name).strong().color(TEXT));
+                    ui.label(egui::RichText::new(&host).color(ACCENT));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if known {
+                            ui.label(egui::RichText::new(with_icon(ic::CHECK_SQUARE, "dans le projet")).small().color(TEXT_WEAK));
+                        } else if ui
+                            .button(with_icon(ic::PLUS, "Ajouter"))
+                            .on_hover_text("Ajoute ce contrôleur au projet, avec son adresse, ses pins et l'ordre de ses couleurs (ou complète le contrôleur qui n'a pas encore d'adresse)")
+                            .clicked()
+                        {
+                            let setup = &mut self.project.leds;
+                            // Le contrôleur d'origine, encore sans adresse, est complété ; sinon un nouveau.
+                            let ci = match setup.controllers.iter().position(|c| c.host.trim().is_empty() && !c.is_pixlite()) {
+                                Some(ci) => ci,
+                                None => {
+                                    let id = setup.next_controller_id();
+                                    setup.controllers.push(leds::Controller::new(id, &info.name, 0));
+                                    setup.controllers.len() - 1
+                                }
+                            };
+                            let c = &mut setup.controllers[ci];
+                            c.host = host.clone();
+                            c.name = info.name.clone();
+                            if !info.outputs.is_empty() {
+                                c.pins = info.outputs.iter().map(|o| o.0).collect();
+                                c.model.clear();
+                            }
+                            if let Some(o) = info.order {
+                                c.order = o;
+                            }
+                            self.led.infos.insert(c.id, info.summary());
+                        }
+                    });
+                });
+                let maker = if info.brand.eq_ignore_ascii_case("WLED") || info.brand.is_empty() { String::new() } else { format!("{} {} · ", info.brand, info.product) };
+                ui.label(
+                    egui::RichText::new(format!("{maker}WLED {} · {} · {} LEDs sur {} sortie(s)", info.version, info.arch, info.leds, info.outputs.len()))
+                        .small()
+                        .color(TEXT_WEAK),
+                );
+            });
+        }
+    }
+
     /// Confirmation avant d'écrire la configuration dans un WLED (il redémarre).
     fn push_confirm(&mut self, ctx: &egui::Context) {
         let Some(id) = self.led.confirm_push else { return };
@@ -4654,7 +4772,7 @@ impl OzApp {
                 goto = Some(3);
             }
             let knobs = if chain { CHAIN_KNOBS } else { source.knobs(kind) };
-            tune_ui(ui, "general", source, knobs, &mut setup.test_color, &mut setup.scenario.palette, &mut setup.scenario.tune, "Automatique : les couleurs propres à chaque scénario");
+            tune_ui(ui, "general", source, knobs, &mut setup.test_color, &mut setup.scenario.palette, &mut setup.scenario.tune, "Automatique : les couleurs propres à chaque scénario", true);
             if source == Source::Scenario {
                 let sc = &mut setup.scenario;
                 family_title(ui, "Tempo et enchaînement");
@@ -4706,7 +4824,7 @@ impl OzApp {
                 });
             });
         }
-        tune_ui(ui, ("group", gid), e.source, e.source.knobs(e.scenario), &mut e.color, &mut e.palette, &mut e.tune, "Automatique : la palette de l'effet général");
+        tune_ui(ui, ("group", gid), e.source, e.source.knobs(e.scenario), &mut e.color, &mut e.palette, &mut e.tune, "Automatique : la palette de l'effet général", false);
         family_title(ui, "Ce groupe");
         percent_slider(ui, &mut e.brightness, "Luminosité du groupe");
         theme::toggle(ui, &mut e.sound, "Réagit au son").on_hover_text("Suit les réglages de l'onglet Son");
@@ -4782,13 +4900,32 @@ type LedFx = (Source, Option<leds::ScenarioKind>);
 const fn sc(k: leds::ScenarioKind) -> LedFx {
     (Source::Scenario, Some(k))
 }
-const LED_FAMILIES: [(&str, &[LedFx]); 6] = {
+const LED_FAMILIES: [(&str, &[LedFx]); 10] = {
     use leds::ScenarioKind as K;
     [
         ("Vidéo", &[(Source::Video, None), (Source::VideoAverage, None)]),
-        ("Ambiance", &[sc(K::Wave), sc(K::WaveColors), sc(K::Breathe), sc(K::Plasma), sc(K::Gradient), sc(K::Rainbow), sc(K::Fire), sc(K::Twinkle), sc(K::Stars)]),
-        ("Mouvement", &[sc(K::Sequence), sc(K::Comets), sc(K::Meteor), sc(K::Scanner), sc(K::TheaterChase), sc(K::Ripple), sc(K::Bounce), sc(K::Rain), sc(K::Sparkles)]),
-        ("Son et rythme", &[sc(K::HeartBeat), sc(K::Sound), sc(K::Pulse), sc(K::Strobe), sc(K::Lightning)]),
+        (
+            "Ambiance",
+            &[sc(K::Wave), sc(K::WaveColors), sc(K::Breathe), sc(K::Colorloop), sc(K::Plasma), sc(K::Noise), sc(K::Gradient), sc(K::Rainbow), sc(K::Pride), sc(K::Flow), sc(K::Sunrise)],
+        ),
+        ("Nature", &[sc(K::Fire), sc(K::Candle), sc(K::Aurora), sc(K::Pacifica), sc(K::Rain), sc(K::Drip), sc(K::Stars), sc(K::Twinkle), sc(K::Ripple)]),
+        (
+            "Mouvement",
+            &[
+                sc(K::Sequence), sc(K::Wipe), sc(K::Running), sc(K::Saw), sc(K::Chase), sc(K::TriChase), sc(K::TheaterChase), sc(K::Railway), sc(K::Android), sc(K::Washer),
+                sc(K::Spots),
+            ],
+        ),
+        ("Points et comètes", &[sc(K::Comets), sc(K::Meteor), sc(K::Scanner), sc(K::Sinelon), sc(K::Juggle), sc(K::Oscillate), sc(K::Bounce), sc(K::Popcorn), sc(K::Spotlights)]),
+        ("Étincelles et jeux", &[sc(K::Sparkles), sc(K::Glitter), sc(K::Dissolve), sc(K::Dynamic), sc(K::Fireworks), sc(K::Matrix), sc(K::Tetris), sc(K::Eyes), sc(K::Tv)]),
+        ("Son et rythme", &[sc(K::HeartBeat), sc(K::Sound), sc(K::Pulse), sc(K::Bpm), sc(K::BeatWaves), sc(K::Strobe), sc(K::StrobeMega), sc(K::Lightning), sc(K::Police)]),
+        (
+            "Son, façon LedFx",
+            &[
+                sc(K::FxEnergy), sc(K::FxPower), sc(K::FxMagnitude), sc(K::FxWavelength), sc(K::FxSpectrum), sc(K::FxScroll), sc(K::FxEqualizer), sc(K::FxBlocks), sc(K::FxBar),
+                sc(K::FxMultiBar), sc(K::FxRain), sc(K::FxMarching), sc(K::FxMelt), sc(K::FxLava), sc(K::FxScan), sc(K::FxPixels), sc(K::FxFire), sc(K::FxStrobe),
+            ],
+        ),
         ("Simple", &[(Source::Solid, None), (Source::Rainbow, None), (Source::Off, None)]),
         ("Repérage", &[(Source::Chase, None), (Source::SweepX, None), (Source::SweepY, None), (Source::SweepZ, None), (Source::Identify, None)]),
     ]
@@ -4846,6 +4983,8 @@ fn tune_ui(
     palette: &mut leds::Palette,
     tn: &mut leds::Tune,
     auto_hint: &str,
+    // Effet général (les bandeaux d'un groupe peuvent se décaler) ou effet d'un groupe.
+    general: bool,
 ) {
     if matches!(source, Source::Off | Source::Identify) {
         return;
@@ -4870,7 +5009,7 @@ fn tune_ui(
     if tn.color_speed != 0.0 {
         ui.ctx().request_repaint();
     }
-    if knobs.speed || knobs.size.is_some() || knobs.density.is_some() || knobs.comets || knobs.along {
+    if knobs.speed || knobs.size.is_some() || knobs.density.is_some() || knobs.comets || knobs.along || knobs.groups {
         family_title(ui, "Réglages");
     }
     if knobs.speed {
@@ -4887,6 +5026,9 @@ fn tune_ui(
             ui.label("Nombre de comètes");
             ui.add(egui::DragValue::new(&mut tn.comets).range(1..=32));
         });
+    }
+    if knobs.groups && general {
+        fx_slider(ui, "Décalage des bandeaux d'un groupe", &mut tn.spread, 0.0..=1.0, d.spread);
     }
     if knobs.along {
         ui.checkbox(&mut tn.reverse, "Sens inversé").on_hover_text("L'effet parcourt chaque bandeau depuis l'autre bout");
@@ -5607,4 +5749,17 @@ fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 fn norm(a: [f32; 3]) -> [f32; 3] {
     let l = dot(a, a).sqrt().max(1e-6);
     a.map(|v| v / l)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_scenario_has_its_chip() {
+        for k in leds::ScenarioKind::ALL {
+            let n = LED_FAMILIES.iter().flat_map(|f| f.1.iter()).filter(|fx| fx.1 == Some(k)).count();
+            assert_eq!(n, 1, "{k:?}");
+        }
+    }
 }
