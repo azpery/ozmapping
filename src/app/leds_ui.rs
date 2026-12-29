@@ -150,12 +150,55 @@ pub(super) struct LedRuntime {
     jobs: Arc<Mutex<HashMap<u32, String>>>,
     /// Lectures terminées, à reporter dans les réglages.
     reads: Arc<Mutex<Vec<(u32, leds::WledInfo)>>>,
-    infos: HashMap<u32, String>,
+    /// Ce que chaque contrôleur lu a dit de lui (sorties, segments), par id.
+    wled: HashMap<u32, leds::WledInfo>,
+    /// Bilan du dernier import de segments, par contrôleur.
+    import_notes: HashMap<u32, String>,
     confirm_push: Option<u32>,
+    /// Import des segments d'un contrôleur : fenêtre de confirmation ouverte.
+    confirm_import: Option<u32>,
     /// Recherche des WLED du réseau local (onglet Contrôleurs).
     scan: Arc<Mutex<leds::Scan>>,
     /// Historique du son pour les effets sonores (défilement, marche…).
     music: leds::MusicTrack,
+    /// Lecteur des enchaînements calés sur la musique (scénario musical, hasard sur les mesures).
+    show: crate::show::Player,
+    /// Instant de la dernière lecture de l'image des sorties (voir `leds_capture`).
+    capture_at: f64,
+    /// OZ_LEDS_READ=1 : lit les contrôleurs WLED au lancement, comme le bouton « Lire » ;
+    /// OZ_LEDS_READ=import : ouvre en plus l'import des segments du premier lu (essais).
+    test_read: Option<String>,
+    test_import: bool,
+    /// OZ_LEDS_COST=1 : temps passé dans les LEDs, affiché une fois par seconde (essais).
+    cost: Option<LedCost>,
+}
+
+/// Lit un contrôleur WLED en tâche de fond : le résultat arrive dans `reads`, repris par
+/// `leds_tick` ; l'avancement et l'erreur éventuelle dans `jobs`.
+fn spawn_read(jobs: &Arc<Mutex<HashMap<u32, String>>>, reads: &Arc<Mutex<Vec<(u32, leds::WledInfo)>>>, id: u32, host: String) {
+    let (jobs, reads) = (jobs.clone(), reads.clone());
+    jobs.lock().unwrap().insert(id, "Lecture…".into());
+    std::thread::spawn(move || match leds::read_controller(&host) {
+        Ok(info) => {
+            jobs.lock().unwrap().remove(&id);
+            reads.lock().unwrap().push((id, info));
+        }
+        Err(e) => {
+            jobs.lock().unwrap().insert(id, format!("Erreur : {e:#}"));
+        }
+    });
+}
+
+/// Temps cumulés depuis le dernier affichage (secondes) : calcul des couleurs, simulateur 3D,
+/// image entière (interface et tessellation comprises), et ce que le simulateur a dessiné.
+#[derive(Default)]
+struct LedCost {
+    tick: f64,
+    sim: f64,
+    cpu: f64,
+    frames: u32,
+    items: usize,
+    at: f64,
 }
 
 impl Default for LedRuntime {
@@ -214,10 +257,17 @@ impl Default for LedRuntime {
             view: None,
             jobs: Arc::new(Mutex::new(HashMap::new())),
             reads: Arc::new(Mutex::new(Vec::new())),
-            infos: HashMap::new(),
+            wled: HashMap::new(),
+            import_notes: HashMap::new(),
             confirm_push: None,
+            confirm_import: None,
             scan: Arc::new(Mutex::new(leds::Scan::default())),
             music: leds::MusicTrack::default(),
+            show: crate::show::Player::default(),
+            capture_at: f64::MIN,
+            test_read: std::env::var("OZ_LEDS_READ").ok(),
+            test_import: false,
+            cost: std::env::var_os("OZ_LEDS_COST").map(|_| LedCost::default()),
         }
     }
 }
@@ -380,17 +430,20 @@ impl OzApp {
         if self.led.selected_set.is_some_and(|id| !self.project.leds.sets.iter().any(|g| g.id == id)) {
             self.led.selected_set = None;
         }
-        // Lectures de contrôleurs terminées : pins et ordre des couleurs reportés dans les réglages.
+        // Lectures de contrôleurs terminées : pins, ordre des couleurs et longueur des sorties
+        // reportés dans les réglages ; sorties et segments gardés pour l'import.
         for (id, info) in std::mem::take(&mut *self.led.reads.lock().unwrap()) {
-            if let Some(c) = self.project.leds.controllers.iter_mut().find(|c| c.id == id) {
-                if !info.outputs.is_empty() {
-                    c.pins = info.outputs.iter().map(|o| o.0).collect();
-                }
-                if let Some(o) = info.order {
-                    c.order = o;
-                }
+            self.project.leds.apply_wled(id, &info);
+            self.led.wled.insert(id, info);
+            if std::mem::take(&mut self.led.test_import) {
+                self.led.confirm_import = Some(id);
             }
-            self.led.infos.insert(id, info.summary());
+        }
+        if let Some(mode) = self.led.test_read.take() {
+            self.led.test_import = mode == "import";
+            for c in self.project.leds.controllers.iter().filter(|c| !c.is_pixlite() && !c.host.trim().is_empty()) {
+                spawn_read(&self.led.jobs, &self.led.reads, c.id, c.host.clone());
+            }
         }
 
         self.refresh_led_cache();
@@ -432,16 +485,37 @@ impl OzApp {
             let pulse = &self.rhythm.pulse;
             // Sans son écouté (tempo tapé), pas de bandes : les effets sonores suivent le tempo.
             let bands = if self.rhythm.source.is_sound() { [pulse.bands[0].level, pulse.bands[1].level, pulse.bands[2].level] } else { [0.0; 3] };
+            // Enchaînement calé sur la musique : le lecteur écoute la grosse caisse et le volume
+            // réel, et dit quel effet jouer (rien à jouer : consigne éteinte).
+            let listening = self.rhythm.source.is_sound() && self.rhythm.input.is_some();
+            let heard = crate::show::Heard {
+                now,
+                beat: self.rhythm.beat_pos,
+                period: self.rhythm.beat_period(),
+                kick: listening && pulse.bands[0].beat,
+                hits: u32::from(listening && pulse.bands[1].beat),
+                loud: pulse.raw,
+                listening,
+                kick_env: if listening { pulse.bands[0].env } else { pulse.env },
+            };
+            let program = if self.project.leds.source == Source::Scenario { self.project.leds.scenario.program() } else { crate::show::Program::Off };
+            let cue = self.led.show.step(program, heard);
             let music = leds::Music {
-                beat: self.rhythm.tempo.beat_at(now) as f32,
+                // Temps du tempo tapé, ou de la grosse caisse du son écouté.
+                beat: self.rhythm.beat_pos as f32,
                 level: pulse.level,
                 env: pulse.env,
                 kick: pulse.bands[0].env,
                 bands,
+                cue,
                 ..leds::Music::default()
             };
             let music = self.led.music.step(now, music);
+            let started = std::time::Instant::now();
             let colors = leds::colors(&self.project.leds, &self.led.leds, &video, now as f32, level, flash, music);
+            if let Some(c) = &mut self.led.cost {
+                c.tick += started.elapsed().as_secs_f64();
+            }
             if let Some((setup, held)) = &self.led.held {
                 video.main = setup.video_output.min(self.project.outputs.len().max(1) - 1);
                 held_colors = Some(leds::colors(setup, held, &video, now as f32, level, None, music));
@@ -501,7 +575,20 @@ impl OzApp {
     /// Fait lire l'image de la sortie pour les LEDs (petite définition), si besoin.
     pub(super) fn leds_capture(&mut self, ui: &egui::Ui) {
         let Some(r) = self.renderer.clone() else { return };
-        for (k, w) in self.frames_needed() {
+        let need = self.frames_needed();
+        if need.is_empty() {
+            return;
+        }
+        // Lire l'image fait attendre la carte graphique : pas à chaque rafraîchissement de l'écran
+        // (120 fois par seconde sur certains), mais à la cadence d'envoi des LEDs, entre 30 et
+        // 60 fois par seconde. Entre deux lectures, la dernière image sert encore.
+        let now = self.clock();
+        let rate = f64::from(self.project.leds.fps.clamp(30, 60));
+        if now - self.led.capture_at < 1.0 / rate - 0.002 {
+            return;
+        }
+        self.led.capture_at = now;
+        for (k, w) in need {
             let o = self.out_size(k);
             let aspect = (o.x / o.y.max(1.0)).clamp(0.2, 5.0);
             let size = (w, ((w as f32 / aspect) as u32).clamp(8, 1024));
@@ -574,6 +661,36 @@ impl OzApp {
 
     /// Simulateur 3D : la salle, le décor (écrans, volumes) et les LEDs allumées.
     fn led_sim(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let started = std::time::Instant::now();
+        self.led_sim_body(ui, rect);
+        if let Some(c) = &mut self.led.cost {
+            c.sim += started.elapsed().as_secs_f64();
+        }
+    }
+
+    /// OZ_LEDS_COST=1 : bilan une fois par seconde (`cpu` : temps de l'image précédente, interface
+    /// et tessellation comprises, mesuré par eframe).
+    pub(super) fn leds_cost_frame(&mut self, cpu: Option<f32>) {
+        let now = self.clock();
+        let (n, fps) = (self.led.leds.len(), self.fps);
+        let Some(c) = &mut self.led.cost else { return };
+        c.frames += 1;
+        c.cpu += f64::from(cpu.unwrap_or(0.0));
+        if now - c.at < 1.0 {
+            return;
+        }
+        let f = f64::from(c.frames.max(1));
+        println!(
+            "LEDs : {n} · {fps:.0} i/s · image {:.2} ms · couleurs {:.3} ms · simulateur {:.2} ms · {} formes",
+            c.cpu / f * 1e3,
+            c.tick / f * 1e3,
+            c.sim / f * 1e3,
+            c.items
+        );
+        *c = LedCost { at: now, ..LedCost::default() };
+    }
+
+    fn led_sim_body(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let room = self.project.leds.room;
         // Glissement en douceur vers la vue demandée.
         if let Some(goal) = self.led.cam_goal {
@@ -731,6 +848,17 @@ impl OzApp {
                 items.push((z, Item::Led { p, r, c, i, hidden: false }));
             }
         }
+        // LEDs de chaque élément : elles se suivent dans la liste (une seule passe, pas une
+        // recherche par élément).
+        let mut spans = vec![(0usize, 0usize); self.project.leds.fixtures.len()];
+        for (i, l) in self.led.leds.iter().enumerate() {
+            if let Some(s) = spans.get_mut(l.fixture) {
+                if s.1 == 0 {
+                    s.0 = i;
+                }
+                s.1 = i + 1;
+            }
+        }
         // Corps des éléments LED : mât des colonnes, fil des autres.
         for (fi, f) in self.project.leds.fixtures.iter().enumerate() {
             let sel = self.led.selected == Some(fi) || f.set == set || self.led.multi.contains(&f.id);
@@ -744,29 +872,59 @@ impl OzApp {
                 let c = f.sky_corners();
                 vec![c[0], c[1], c[2], c[3], c[0]]
             } else {
-                self.led.leds.iter().filter(|l| l.fixture == fi).map(|l| l.pos).collect()
+                self.led.leds[spans[fi].0..spans[fi].1].iter().map(|l| l.pos).collect()
             };
-            for w in pts.windows(2) {
-                if let (Some(a), Some(b)) = (view.project(w[0]), view.project(w[1])) {
-                    // Un peu derrière les LEDs qu'il porte.
-                    let z = (a.1 + b.1) * 0.5;
-                    if sel {
-                        let halo = Stroke::new(width + 8.0, ACCENT.gamma_multiply(0.25));
-                        items.push((z + 0.02, Item::Wire { a: a.0, b: b.0, stroke: halo, z, hidden: false }));
+            let proj: Vec<Option<(egui::Pos2, f32)>> = pts.iter().map(|p| view.project(*p)).collect();
+            let mut i = 0;
+            while i + 1 < proj.len() {
+                let (Some(a), Some(mut b)) = (proj[i], proj[i + 1]) else {
+                    i += 1;
+                    continue;
+                };
+                let mut j = i + 1;
+                // Fil droit à l'écran : un seul trait pour plusieurs LEDs, tant qu'il reste court
+                // (chaque bout est trié et caché en profondeur pour son compte) et qu'aucune LED
+                // ne s'en écarte de plus d'un demi-point.
+                // (Sa direction : celle de la première LED à un point et demi au moins du départ ;
+                // plus près, des LEDs serrées ne donnent pas de direction fiable.)
+                let mut dir: Option<egui::Vec2> = None;
+                let aim = |v: egui::Vec2| (v.length() >= 1.5).then(|| v.normalized());
+                dir = dir.or(aim(b.0 - a.0));
+                while let Some(Some(n)) = proj.get(j + 1) {
+                    let v = n.0 - a.0;
+                    if v.length() > 14.0 || (n.1 - a.1).abs() > 0.12 || dir.is_some_and(|d| (v.x * d.y - v.y * d.x).abs() > 0.5 || v.dot(d) < 0.0) {
+                        break;
                     }
-                    let stroke = Stroke::new(width, color);
-                    items.push((z + 0.01, Item::Wire { a: a.0, b: b.0, stroke, z, hidden: false }));
+                    dir = dir.or(aim(v));
+                    b = *n;
+                    j += 1;
                 }
+                // Un peu derrière les LEDs qu'il porte.
+                let z = (a.1 + b.1) * 0.5;
+                if sel {
+                    let halo = Stroke::new(width + 8.0, ACCENT.gamma_multiply(0.25));
+                    items.push((z + 0.02, Item::Wire { a: a.0, b: b.0, stroke: halo, z, hidden: false }));
+                }
+                let stroke = Stroke::new(width, color);
+                items.push((z + 0.01, Item::Wire { a: a.0, b: b.0, stroke, z, hidden: false }));
+                i = j;
             }
         }
         hide_covered_leds(&mut items);
-        items.sort_by(|a, b| b.0.total_cmp(&a.0));
+        // Du plus loin au plus près. On trie des numéros, pas les objets eux-mêmes : ils sont
+        // gros (un carreau porte son maillage), et les déplacer par milliers coûtait plus cher
+        // que tout le reste du simulateur.
+        let mut order: Vec<u32> = (0..items.len() as u32).collect();
+        order.sort_by(|&a, &b| items[b as usize].0.total_cmp(&items[a as usize].0));
+        if let Some(c) = &mut self.led.cost {
+            c.items = items.len();
+        }
 
         let hover = resp.hover_pos();
         let mut hovered_led: Option<(usize, f32)> = None;
         let mut hovered_surface: Option<usize> = None;
         let mut hovered_quad: Option<[[f32; 3]; 4]> = None;
-        for (_, item) in &items {
+        for item in order.iter().map(|&k| &items[k as usize].1) {
             match item {
                 Item::Tile { pts, mesh, surface, quad, .. } => {
                     painter.add(egui::Shape::mesh(mesh.clone()));
@@ -3232,6 +3390,7 @@ impl OzApp {
         sec.show(ui, 6, |ui| self.leds_groups_ui(ui));
 
         self.push_confirm(ui.ctx());
+        self.import_confirm(ui.ctx());
     }
 
     /// Gros interrupteur de l'envoi en direct aux WLED.
@@ -4104,6 +4263,14 @@ impl OzApp {
                 });
                 ui.checkbox(&mut f.reverse, "Câblé à l'envers").on_hover_text("Le fil arrive par l'autre bout");
             });
+            if f.gap > 0 {
+                ui.horizontal(|ui| {
+                    ui.label("LEDs noires avant");
+                    ui.add(egui::DragValue::new(&mut f.gap).range(0..=leds::MAX_COUNT));
+                })
+                .response
+                .on_hover_text("LEDs laissées noires sur le fil avant cet élément (reprises du contrôleur à l'import de ses segments). 0 : il suit directement le précédent.");
+            }
             if !groups.is_empty() {
                 ui.horizontal(|ui| {
                     ui.label("Groupe");
@@ -4331,6 +4498,8 @@ impl OzApp {
         for ci in 0..n_ctrl {
             let layout = self.project.leds.layout(ci);
             let attached = self.project.leds.fixtures.iter().filter(|f| f.controller == self.project.leds.controllers[ci].id).count();
+            // Écarts avec ce qui a été lu sur le contrôleur (calculés avant de modifier la carte).
+            let gaps = self.led.wled.get(&self.project.leds.controllers[ci].id).map_or(Vec::new(), |info| self.project.leds.wled_gaps(ci, info));
             let c = &mut self.project.leds.controllers[ci];
             let id = c.id;
             theme::card().show(ui, |ui| {
@@ -4409,8 +4578,23 @@ impl OzApp {
                     }
                     if c.pins.len() > 1 && ui.small_button("−").on_hover_text("Retirer la dernière sortie").clicked() {
                         c.pins.pop();
+                        c.lens.truncate(c.pins.len());
                     }
                 });
+                // LEDs réservées : la longueur de chaque sortie dans le contrôleur.
+                if c.lens.iter().any(|&n| n > 0) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("LEDs").on_hover_text(
+                            "Longueur de chaque sortie dans le contrôleur (lue sur lui). La sortie suivante commence après, même si moins de LEDs y sont branchées ici. \
+                             0 : juste les LEDs des éléments branchés.",
+                        );
+                        c.lens.resize(c.pins.len(), 0);
+                        for (o, n) in c.lens.iter_mut().enumerate() {
+                            ui.label(egui::RichText::new(format!("S{}", o + 1)).small().color(TEXT_WEAK));
+                            ui.add(egui::DragValue::new(n).range(0..=leds::MAX_COUNT * 4).custom_formatter(|v, _| if v < 1.0 { "auto".into() } else { format!("{v}") }));
+                        }
+                    });
+                }
                 }
                 // Répartition des LEDs.
                 if layout.outputs.is_empty() {
@@ -4440,34 +4624,51 @@ impl OzApp {
                         layout.outputs.iter().map(|(o, s, n)| format!("S{} : {}–{}", o + 1, s, s + n - 1)).collect();
                     ui.label(egui::RichText::new(format!("{} LEDs  ·  {}", layout.total, outs.join("  ·  "))).small().color(TEXT_WEAK));
                 }
-                if let Some(info) = self.led.infos.get(&id) {
-                    ui.label(egui::RichText::new(with_icon(ic::INFO, info)).small().color(ACCENT));
+                let read = self.led.wled.get(&id).filter(|_| !c.is_pixlite());
+                if let Some(info) = read {
+                    ui.label(egui::RichText::new(with_icon(ic::INFO, &info.summary())).small().color(ACCENT));
+                    wled_details(ui, info);
+                    for gap in &gaps {
+                        ui.label(egui::RichText::new(with_icon(ic::WARNING, gap)).small().color(WARN));
+                    }
+                    if !gaps.is_empty() {
+                        ui.label(
+                            egui::RichText::new("La répartition des LEDs n'est pas celle du contrôleur : importez ses segments, ou envoyez-lui la configuration.")
+                                .small()
+                                .color(WARN),
+                        );
+                    }
+                }
+                if let Some(note) = self.led.import_notes.get(&id) {
+                    ui.label(egui::RichText::new(with_icon(ic::CHECK_SQUARE, note)).small().color(ACCENT));
                 }
                 if let Some(msg) = jobs.get(&id) {
                     let color = if msg.starts_with("Erreur") { theme::DANGER } else { WARN };
                     ui.label(egui::RichText::new(msg).small().color(color));
                 }
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let has_host = !c.host.trim().is_empty();
                     let wled = !c.is_pixlite();
                     if wled
                         && ui
                         .add_enabled(has_host, egui::Button::new(with_icon(ic::DOWNLOAD_SIMPLE, "Lire")))
-                        .on_hover_text("Lit le nom, la version, les sorties et les pins du contrôleur")
+                        .on_hover_text("Lit sur le contrôleur son nom, sa version, ses sorties (pins, nombre de LEDs, ordre des couleurs) et ses segments")
                         .clicked()
                     {
-                        let host = c.host.clone();
-                        let (jobs, reads) = (self.led.jobs.clone(), self.led.reads.clone());
-                        jobs.lock().unwrap().insert(id, "Lecture…".into());
-                        std::thread::spawn(move || match leds::read_controller(&host) {
-                            Ok(info) => {
-                                jobs.lock().unwrap().remove(&id);
-                                reads.lock().unwrap().push((id, info));
-                            }
-                            Err(e) => {
-                                jobs.lock().unwrap().insert(id, format!("Erreur : {e:#}"));
-                            }
-                        });
+                        self.led.import_notes.remove(&id);
+                        spawn_read(&self.led.jobs, &self.led.reads, id, c.host.clone());
+                    }
+                    if wled
+                        && read.is_some_and(|i| !i.buses.is_empty())
+                        && ui
+                            .add(egui::Button::new(with_icon(ic::DOWNLOAD_SIMPLE, "Importer les segments…")))
+                            .on_hover_text(
+                                "Crée dans la scène un élément LED par segment du contrôleur (nom, nombre de LEDs, sortie, sens), dans l'ordre du fil. \
+                                 Les éléments déjà branchés sont mis à jour : ils gardent leur forme et leur place.",
+                            )
+                            .clicked()
+                    {
+                        self.led.confirm_import = Some(id);
                     }
                     if wled
                         && ui
@@ -4573,7 +4774,7 @@ impl OzApp {
                             ui.label(egui::RichText::new(with_icon(ic::CHECK_SQUARE, "dans le projet")).small().color(TEXT_WEAK));
                         } else if ui
                             .button(with_icon(ic::PLUS, "Ajouter"))
-                            .on_hover_text("Ajoute ce contrôleur au projet, avec son adresse, ses pins et l'ordre de ses couleurs (ou complète le contrôleur qui n'a pas encore d'adresse)")
+                            .on_hover_text("Ajoute ce contrôleur au projet, avec son adresse, ses sorties et l'ordre de ses couleurs (ou complète le contrôleur qui n'a pas encore d'adresse). Ses segments s'importent ensuite depuis sa carte, plus bas.")
                             .clicked()
                         {
                             let setup = &mut self.project.leds;
@@ -4589,22 +4790,24 @@ impl OzApp {
                             let c = &mut setup.controllers[ci];
                             c.host = host.clone();
                             c.name = info.name.clone();
-                            if !info.outputs.is_empty() {
-                                c.pins = info.outputs.iter().map(|o| o.0).collect();
-                                c.model.clear();
-                            }
-                            if let Some(o) = info.order {
-                                c.order = o;
-                            }
-                            self.led.infos.insert(c.id, info.summary());
+                            let id = c.id;
+                            setup.apply_wled(id, info);
+                            self.led.wled.insert(id, info.clone());
                         }
                     });
                 });
                 let maker = if info.brand.eq_ignore_ascii_case("WLED") || info.brand.is_empty() { String::new() } else { format!("{} {} · ", info.brand, info.product) };
                 ui.label(
-                    egui::RichText::new(format!("{maker}WLED {} · {} · {} LEDs sur {} sortie(s)", info.version, info.arch, info.leds, info.outputs.len()))
-                        .small()
-                        .color(TEXT_WEAK),
+                    egui::RichText::new(format!(
+                        "{maker}WLED {} · {} · {} LEDs sur {} sortie(s) · {} segment(s)",
+                        info.version,
+                        info.arch,
+                        info.leds,
+                        info.buses.len(),
+                        info.segments.len()
+                    ))
+                    .small()
+                    .color(TEXT_WEAK),
                 );
             });
         }
@@ -4649,15 +4852,114 @@ impl OzApp {
         }
         let names: Vec<(String, bool)> =
             layout.fixtures.iter().map(|&(fi, _, _)| (setup.fixtures[fi].name.clone(), setup.fixtures[fi].reverse)).collect();
-        let jobs = self.led.jobs.clone();
+        let (jobs, reads) = (self.led.jobs.clone(), self.led.reads.clone());
         jobs.lock().unwrap().insert(id, "Démarrage…".into());
+        self.led.import_notes.remove(&id);
         std::thread::spawn(move || {
             let progress = |m: String| {
                 jobs.lock().unwrap().insert(id, m);
             };
             let res = leds::push_config(c.host.trim(), &c, &layout, &names, &progress);
+            // Relu aussitôt : ce qui est affiché du contrôleur est ce qu'il a maintenant.
+            if res.is_ok() && let Ok(info) = leds::read_controller(c.host.trim()) {
+                reads.lock().unwrap().push((id, info));
+            }
             jobs.lock().unwrap().insert(id, res.unwrap_or_else(|e| format!("Erreur : {e:#}")));
         });
+    }
+
+    /// Confirmation avant d'importer les segments d'un contrôleur : ce qui va être créé, mis à
+    /// jour ou débranché (essai sur une copie de la scène).
+    fn import_confirm(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.led.confirm_import else { return };
+        let (Some(info), Some(c)) = (self.led.wled.get(&id).cloned(), self.project.leds.controllers.iter().find(|c| c.id == id).cloned()) else {
+            self.led.confirm_import = None;
+            return;
+        };
+        let at = self.led.cursor3d.unwrap_or([-1.0, 0.0, 2.0]);
+        let mut trial = self.project.leds.clone();
+        let res = trial.import_wled(id, &info, at);
+        let items = info.items();
+        let mut answer = None;
+        egui::Modal::new(egui::Id::unique("led_import_confirm")).show(ctx, |ui| {
+            ui.set_max_width(520.0);
+            theme::section(ui, ic::DOWNLOAD_SIMPLE, &format!("Importer les segments de {} ?", c.name));
+            ui.label(format!(
+                "{} élément(s) LED, dans l'ordre du fil : {} nouveau(x), {} mis à jour{}.",
+                items.len(),
+                res.created.len(),
+                res.updated,
+                if res.unplugged > 0 { format!(", {} en trop débranché(s) (gardés dans la scène)", res.unplugged) } else { String::new() }
+            ));
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                egui::Grid::new("led_import_items").striped(true).num_columns(4).spacing([10.0, 3.0]).show(ui, |ui| {
+                    for (k, it) in items.iter().enumerate() {
+                        ui.label(egui::RichText::new(&it.name).strong().color(TEXT));
+                        ui.label(egui::RichText::new(format!("{} LEDs", it.len)).small().color(TEXT_WEAK));
+                        ui.label(egui::RichText::new(format!("sortie {}", it.bus + 1)).small().color(TEXT_WEAK));
+                        // Ce que le segment devient dans la scène : un nouvel élément, ou celui
+                        // déjà branché là, mis à jour.
+                        let mut notes = Vec::new();
+                        match res.matched.get(k).cloned().flatten() {
+                            Some((name, n)) if n as usize != it.len => notes.push(format!("met à jour « {name} » ({} LEDs au lieu de {n})", it.len)),
+                            Some((name, _)) => notes.push(format!("met à jour « {name} »")),
+                            None => notes.push("nouvel élément".to_owned()),
+                        }
+                        if it.reverse {
+                            notes.push("à l'envers".to_owned());
+                        }
+                        if it.gap > 0 {
+                            notes.push(format!("{} LED(s) noires avant", it.gap));
+                        }
+                        ui.label(egui::RichText::new(notes.join(" · ")).small().color(TEXT_WEAK));
+                        ui.end_row();
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(
+                    "Les nouveaux éléments sont des colonnes posées côte à côte : donnez-leur ensuite leur forme et leur place dans l'onglet Éléments LED. \
+                     Rien n'est écrit dans le contrôleur.",
+                )
+                .small()
+                .color(TEXT_WEAK),
+            );
+            if res.sort_off {
+                ui.label(egui::RichText::new("Le rangement automatique par nom sera coupé : l'ordre de la liste doit rester celui du fil.").small().color(WARN));
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.add(theme::primary_button("Importer")).clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Annuler").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        let Some(ok) = answer else { return };
+        self.led.confirm_import = None;
+        if !ok {
+            return;
+        }
+        let res = self.project.leds.import_wled(id, &info, at);
+        self.led.import_notes.insert(
+            id,
+            format!(
+                "Segments importés : {} nouveau(x), {} mis à jour{}",
+                res.created.len(),
+                res.updated,
+                if res.unplugged > 0 { format!(", {} débranché(s)", res.unplugged) } else { String::new() }
+            ),
+        );
+        // Les nouveaux éléments sont choisis ensemble, prêts à être placés.
+        self.led.multi = res.created.clone();
+        self.led.selected = res.created.first().and_then(|fid| self.project.leds.fixtures.iter().position(|f| f.id == *fid));
+        if self.shown_view() == LedView::Output {
+            self.led.view = Some(LedView::Both);
+        }
     }
 
     /// Onglet Sortie : l'image suivie par les LEDs, la luminosité et la cadence d'envoi.
@@ -4756,16 +5058,19 @@ impl OzApp {
                 setup.source = Source::Off;
                 setup.scenario.chain = false;
             }
-            let chain = setup.source == Source::Scenario && setup.scenario.chain;
+            // Un enchaînement (au hasard, ou scénario musical) choisit lui-même les effets.
+            let chain = setup.source == Source::Scenario && (setup.scenario.chain || setup.scenario.show.on);
             if let Some((src, kind)) = effect_chips(ui, Some((setup.source, setup.scenario.kind)), chain, true) {
                 setup.source = src;
                 if let Some(k) = kind {
                     setup.scenario.kind = k;
                     setup.scenario.chain = false;
+                    setup.scenario.show.on = false;
                 }
             }
             if chain {
-                ui.label(egui::RichText::new("Enchaînement au hasard en cours : cliquez un effet pour vous y arrêter.").small().color(ACCENT));
+                let what = if setup.scenario.show.on { "Scénario musical" } else { "Enchaînement au hasard" };
+                ui.label(egui::RichText::new(format!("{what} en cours : cliquez un effet pour vous y arrêter.")).small().color(ACCENT));
             }
             let (source, kind) = (setup.source, setup.scenario.kind);
             if source == Source::Video && ui.small_button(with_icon(ic::MONITOR, "Caler l'image sur les LEDs…")).on_hover_text("Onglet Sortie : sortie suivie, vue, étirement").clicked() {
@@ -4776,14 +5081,48 @@ impl OzApp {
             if source == Source::Scenario {
                 let sc = &mut setup.scenario;
                 family_title(ui, "Tempo et enchaînement");
-                ui.checkbox(&mut sc.sync, "Sur le tempo (onglet Rythme)")
-                    .on_hover_text("Les battements, vagues et allumages suivent le tempo tapé ou détecté. Sinon : 120 BPM.");
-                ui.checkbox(&mut sc.chain, "Enchaîner les scénarios au hasard")
-                    .on_hover_text("Un scénario tiré au hasard à chaque fois (jamais le stroboscope ni les éclairs), avec un fondu");
-                ui.add_enabled_ui(sc.chain, |ui| {
-                    fit_slider(ui, "Durée d'un scénario", egui::Slider::new(&mut sc.chain_secs, 3.0..=600.0).logarithmic(true).suffix(" s"));
-                    fit_slider(ui, "Fondu", egui::Slider::new(&mut sc.chain_fade, 0.0..=10.0).suffix(" s"));
+                // 0 : un seul effet ; 1 : au hasard ; 2 : scénario musical.
+                let mode = if sc.show.on { 2 } else { usize::from(sc.chain) };
+                let mut pick = mode;
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut pick, 0, "Un seul effet").on_hover_text("L'effet choisi ci-dessus, tant que vous n'en changez pas");
+                    ui.selectable_value(&mut pick, 1, with_icon(ic::SHUFFLE, "Au hasard"))
+                        .on_hover_text("Un effet tiré au hasard à chaque fois (jamais ceux qui clignotent fort) : toutes les quelques secondes, ou pile sur les mesures");
+                    ui.selectable_value(&mut pick, 2, with_icon(ic::WAVEFORM, "Scénario musical")).on_hover_text(
+                        "Les effets suivent le morceau : lumière basse pendant le break, montée, puis éclair et effets intenses quand ça drop.\n\
+                         Les changements d'effet tombent sur les mesures.",
+                    );
                 });
+                if pick != mode {
+                    sc.chain = pick == 1;
+                    sc.show.on = pick == 2;
+                }
+                let sync_hint = "Les battements, vagues et allumages suivent le tempo de l'onglet Rythme : celui que vous tapez, ou celui de la grosse caisse du son écouté. Sinon : 120 BPM.";
+                match pick {
+                    0 => {
+                        ui.checkbox(&mut sc.sync, "Sur le tempo (onglet Rythme)").on_hover_text(sync_hint);
+                    }
+                    1 => {
+                        let mut bars = sc.chain_bars > 0;
+                        if theme::toggle(ui, &mut bars, "Calé sur les mesures")
+                            .on_hover_text("L'effet change pile sur une mesure (4 temps) du tempo de l'onglet Rythme, avec un fondu enchaîné. Sinon : toutes les quelques secondes, en passant par le noir.")
+                            .changed()
+                        {
+                            sc.chain_bars = if bars { 8 } else { 0 };
+                        }
+                        if bars {
+                            fit_slider(ui, "Mesures par effet", egui::Slider::new(&mut sc.chain_bars, 1..=64).logarithmic(true));
+                        } else {
+                            ui.checkbox(&mut sc.sync, "Sur le tempo (onglet Rythme)").on_hover_text(sync_hint);
+                            fit_slider(ui, "Durée d'un effet", egui::Slider::new(&mut sc.chain_secs, 3.0..=600.0).logarithmic(true).suffix(" s"));
+                        }
+                        fit_slider(ui, "Fondu", egui::Slider::new(&mut sc.chain_fade, 0.0..=10.0).suffix(" s"));
+                    }
+                    _ => {
+                        let listening = self.rhythm.source.is_sound() && self.rhythm.input.is_some();
+                        show_ui(ui, &mut sc.show, &mut self.led.show, listening);
+                    }
+                }
             }
             if let Some(n) = goto {
                 self.sub_tab[RightTab::Leds as usize] = n;
@@ -4900,7 +5239,7 @@ type LedFx = (Source, Option<leds::ScenarioKind>);
 const fn sc(k: leds::ScenarioKind) -> LedFx {
     (Source::Scenario, Some(k))
 }
-const LED_FAMILIES: [(&str, &[LedFx]); 10] = {
+const LED_FAMILIES: [(&str, &[LedFx]); 11] = {
     use leds::ScenarioKind as K;
     [
         ("Vidéo", &[(Source::Video, None), (Source::VideoAverage, None)]),
@@ -4926,10 +5265,174 @@ const LED_FAMILIES: [(&str, &[LedFx]); 10] = {
                 sc(K::FxMultiBar), sc(K::FxRain), sc(K::FxMarching), sc(K::FxMelt), sc(K::FxLava), sc(K::FxScan), sc(K::FxPixels), sc(K::FxFire), sc(K::FxStrobe),
             ],
         ),
+        (
+            "Tunnel",
+            &[
+                sc(K::TnRings), sc(K::TnShock), sc(K::TnVolley), sc(K::TnScan), sc(K::TnFill), sc(K::TnGate), sc(K::TnHelix), sc(K::TnVortex), sc(K::TnWarp), sc(K::TnChecker),
+                sc(K::TnTide), sc(K::TnSound),
+            ],
+        ),
         ("Simple", &[(Source::Solid, None), (Source::Rainbow, None), (Source::Off, None)]),
         ("Repérage", &[(Source::Chase, None), (Source::SweepX, None), (Source::SweepY, None), (Source::SweepZ, None), (Source::Identify, None)]),
     ]
 };
+
+/// Scénario musical : choix parmi ceux proposés, moment en cours et boutons pour l'imposer,
+/// réglages d'ensemble, puis les effets de chaque moment.
+fn show_ui(ui: &mut egui::Ui, show: &mut crate::show::Show, player: &mut crate::show::Player, listening: bool) {
+    use crate::show::{Moment, Preset};
+    let weak = |t: &str| egui::RichText::new(t).small().color(TEXT_WEAK);
+    // ---- Scénario proposé.
+    let current = show.preset();
+    ui.horizontal(|ui| {
+        ui.label("Scénario");
+        let shown = current.map_or("Personnalisé", Preset::name);
+        egui::ComboBox::from_id_salt("led_show_preset").selected_text(shown).width(200.0).show_ui(ui, |ui| {
+            for p in Preset::ALL {
+                let harsh = p.show().harsh();
+                let text = if harsh { with_icon(ic::WARNING, p.name()) } else { p.name().to_owned() };
+                if ui.selectable_label(current == Some(p), text).on_hover_text(p.hint()).clicked() {
+                    // La sensibilité est un réglage de la salle, pas du scénario : on la garde.
+                    *show = crate::show::Show { sensitivity: show.sensitivity, ..p.show() };
+                }
+            }
+        });
+    });
+    match current {
+        Some(p) => ui.label(weak(p.hint())),
+        None => ui.label(weak("Scénario retouché : choisissez-en un dans la liste pour repartir d'une proposition.")),
+    };
+    if show.harsh() {
+        ui.label(egui::RichText::new(with_icon(ic::WARNING, "Ce scénario joue des effets qui clignotent fort : attention aux personnes sensibles à la lumière.")).small().color(theme::WARN));
+    }
+    // ---- En ce moment.
+    family_title(ui, "En ce moment");
+    let moment = player.moment();
+    let tint = match moment {
+        Moment::Calm => Color32::from_rgb(90, 150, 255),
+        Moment::Build => theme::WARN,
+        Moment::Drop => theme::DANGER,
+        Moment::Groove => ACCENT,
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new(moment.name()).strong().color(tint)).on_hover_text(moment.hint());
+        let left = player.bars_left().ceil() as u32;
+        ui.label(weak(&format!("· {} · change dans {left} mesure{}", player.playing().name(), if left > 1 { "s" } else { "" })));
+    });
+    let held = player.held();
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .selectable_label(held.is_none(), "Auto")
+            .on_hover_text(if listening { "La musique décide : la grosse caisse et le volume donnent les moments" } else { "Plein régime sur le tempo, jusqu'à ce que vous imposiez un moment" })
+            .clicked()
+        {
+            player.request(None);
+        }
+        for m in [Moment::Calm, Moment::Build, Moment::Groove] {
+            if ui.selectable_label(held == Some(m), m.name()).on_hover_text(format!("Impose ce moment jusqu'à nouvel ordre. {}", m.hint())).clicked() {
+                player.request(Some(m));
+            }
+        }
+        if ui
+            .button(egui::RichText::new(with_icon(ic::LIGHTNING, "Drop !")).strong().color(theme::DANGER))
+            .on_hover_text("Déclenche le drop tout de suite : éclair, effets du drop pendant sa durée, puis retour au plein régime (et à l'écoute de la musique)")
+            .clicked()
+        {
+            player.request(Some(Moment::Drop));
+        }
+    });
+    if listening {
+        // Volume du moment par rapport aux passages pleins : ce que la détection regarde.
+        ui.horizontal(|ui| {
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(120.0, 8.0), Sense::hover());
+            ui.painter().rect_filled(r, 4.0, theme::WIDGET);
+            let lv = (player.energy() / 1.2).clamp(0.0, 1.0);
+            ui.painter().rect_filled(Rect::from_min_size(r.min, Vec2::new(r.width() * lv, r.height())), 4.0, tint);
+            resp.on_hover_text("Volume du moment par rapport aux passages pleins du morceau. Il baisse pendant un break ; le drop le fait remonter d'un coup.");
+            ui.label(weak("volume par rapport au morceau"));
+        });
+    } else {
+        ui.label(weak(
+            "Aucun son écouté (onglet Rythme : micro, carte son ou son de l'ordinateur) : le scénario reste en plein régime sur le tempo tapé. \
+             Les boutons ci-dessus lancent le calme, la montée et le drop à la main.",
+        ));
+    }
+    // ---- Réglages d'ensemble.
+    family_title(ui, "Réglages");
+    fit_slider(ui, "Mesures par effet", egui::Slider::new(&mut show.bars, 1..=64).logarithmic(true))
+        .on_hover_text("Au sein d'un même moment, l'effet change toutes les tant de mesures (4 temps), pile sur la mesure");
+    fit_slider(ui, "Durée du drop (mesures)", egui::Slider::new(&mut show.drop_bars, 1..=64).logarithmic(true))
+        .on_hover_text("Après ce nombre de mesures, le drop laisse la place au plein régime");
+    percent_slider(ui, &mut show.flash, "Éclair à l'impact du drop")
+        .on_hover_text("Éclair blanc sur le coup de grosse caisse qui lance le drop, d'autant plus fort que le break était bas. 0 : pas d'éclair.");
+    fit_slider(ui, "Sensibilité aux breaks", egui::Slider::new(&mut show.sensitivity, 0.4..=2.5).logarithmic(true))
+        .on_hover_text("Plus haut : un court silence de la grosse caisse suffit à passer au calme. Plus bas : seuls les vrais breaks comptent.");
+    // ---- Chaque moment.
+    family_title(ui, "Effets de chaque moment");
+    for m in Moment::ALL {
+        let playing = m == moment;
+        let title = egui::RichText::new(format!("{} · {} effet(s)", m.name(), show.phase(m).kinds.len()));
+        egui::CollapsingHeader::new(if playing { title.color(tint) } else { title }).id_salt(("led_show_phase", m.name())).show(ui, |ui| {
+            ui.label(weak(m.hint()));
+            let ph = show.phase_mut(m);
+            let mut remove = None;
+            ui.horizontal_wrapped(|ui| {
+                for (i, k) in ph.kinds.iter().enumerate() {
+                    let text = if k.harsh() { with_icon(ic::WARNING, k.name()) } else { k.name().to_owned() };
+                    if ui.add(egui::Button::new(format!("{text}  {}", ic::X)).small()).on_hover_text("Cliquez pour retirer cet effet de ce moment").clicked() {
+                        remove = Some(i);
+                    }
+                }
+                ui.menu_button(with_icon(ic::PLUS, "Effet"), |ui| {
+                    for (family, list) in LED_FAMILIES {
+                        let kinds: Vec<leds::ScenarioKind> = list.iter().filter_map(|&(_, k)| k).collect();
+                        if kinds.is_empty() {
+                            continue;
+                        }
+                        ui.menu_button(family, |ui| {
+                            for k in kinds {
+                                let on = ph.kinds.contains(&k);
+                                let text = if k.harsh() { with_icon(ic::WARNING, k.name()) } else { k.name().to_owned() };
+                                if ui.selectable_label(on, text).clicked() {
+                                    if on {
+                                        ph.kinds.retain(|x| *x != k);
+                                    } else if ph.kinds.len() < 64 {
+                                        ph.kinds.push(k);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                })
+                .response
+                .on_hover_text("Ajoute (ou retire) des effets à ce moment : ils sont joués tour à tour, au hasard");
+            });
+            if let Some(i) = remove {
+                ph.kinds.remove(i);
+            }
+            if ph.kinds.is_empty() {
+                ui.label(egui::RichText::new("Aucun effet : ce moment joue ceux du plein régime.").small().color(theme::WARN));
+            }
+            percent_slider(ui, &mut ph.brightness, "Luminosité");
+            ui.horizontal(|ui| {
+                ui.label("Allure");
+                let pace = ph.pace();
+                for (v, text, hover) in [(0.5, "Demi-tempo", "Les effets vont deux fois moins vite que le tempo"), (1.0, "Tempo", "Les effets suivent le tempo"), (2.0, "Double", "Les effets vont deux fois plus vite que le tempo")] {
+                    if ui.selectable_label(pace == v, text).on_hover_text(hover).clicked() {
+                        ph.speed = v;
+                    }
+                }
+            });
+            percent_slider(ui, &mut ph.punch, "Coup sur la grosse caisse")
+                .on_hover_text("La lumière frappe sur chaque coup de grosse caisse (ou chaque temps, sans son écouté) et retombe entre deux. 0 : lumière constante.");
+            ui.horizontal(|ui| {
+                ui.label("Palette");
+                palette_combo(ui, ("led_show_palette", m.name()), &mut ph.palette, "Automatique : la palette de l'effet général");
+            });
+        });
+    }
+    ui.ctx().request_repaint();
+}
 
 /// Réglages montrés pendant l'enchaînement au hasard : ceux de tous les scénarios.
 const CHAIN_KNOBS: leds::Knobs = leds::Knobs {
@@ -4941,6 +5444,7 @@ const CHAIN_KNOBS: leds::Knobs = leds::Knobs {
     along: true,
     spatial: false,
     groups: true,
+    tunnel: false,
 };
 
 /// Étiquettes des effets, par famille. Renvoie l'effet cliqué. `current` : l'effet en cours
@@ -4961,6 +5465,12 @@ fn effect_chips(ui: &mut egui::Ui, current: Option<(Source, leds::ScenarioKind)>
                 let mut resp = ui.selectable_label(on, text);
                 if harsh {
                     resp = resp.on_hover_text("Clignote fort : attention aux personnes sensibles à la lumière. Jamais tiré au hasard par l'enchaînement.");
+                }
+                if kind.is_some_and(leds::ScenarioKind::tunnel) {
+                    resp = resp.on_hover_text(
+                        "Se joue dans la profondeur de l'installation, d'après la place réelle des LEDs : pensé pour une enfilade d'arches \
+                         (onglet Éléments LED, « Tunnel d'arches »), avec ou sans bandes au sol. Marche aussi avec une rangée de colonnes.",
+                    );
                 }
                 if resp.clicked() {
                     picked = Some((src, kind));
@@ -5009,7 +5519,7 @@ fn tune_ui(
     if tn.color_speed != 0.0 {
         ui.ctx().request_repaint();
     }
-    if knobs.speed || knobs.size.is_some() || knobs.density.is_some() || knobs.comets || knobs.along || knobs.groups {
+    if knobs.speed || knobs.size.is_some() || knobs.density.is_some() || knobs.comets || knobs.along || knobs.groups || knobs.tunnel {
         family_title(ui, "Réglages");
     }
     if knobs.speed {
@@ -5033,7 +5543,14 @@ fn tune_ui(
     if knobs.along {
         ui.checkbox(&mut tn.reverse, "Sens inversé").on_hover_text("L'effet parcourt chaque bandeau depuis l'autre bout");
     }
-    if knobs.along || knobs.groups || knobs.spatial {
+    if knobs.tunnel {
+        ui.checkbox(&mut tn.reverse, "Du fond vers l'entrée").on_hover_text("L'effet remonte le tunnel au lieu de s'y enfoncer");
+        family_title(ui, "Miroir");
+        ui.horizontal_wrapped(|ui| {
+            theme::toggle(ui, &mut tn.mirror.groups, "Entrée ↔ fond").on_hover_text("L'effet part des deux bouts du tunnel et se rejoint au milieu");
+            theme::toggle(ui, &mut tn.mirror.x, "Gauche ↔ droite").on_hover_text("Le côté droit des arches reflète le côté gauche");
+        });
+    } else if knobs.along || knobs.groups || knobs.spatial {
         family_title(ui, "Miroir");
         ui.horizontal_wrapped(|ui| {
             if knobs.along {
@@ -5049,6 +5566,44 @@ fn tune_ui(
                 theme::toggle(ui, &mut tn.mirror.y, "Haut ↔ bas").on_hover_text("La moitié basse de l'installation reflète la moitié haute");
             }
         });
+    }
+}
+
+/// Ce qui a été lu sur un contrôleur WLED : ses sorties, ses segments, et les réglages qui gênent.
+fn wled_details(ui: &mut egui::Ui, info: &leds::WledInfo) {
+    let weak = |t: String| egui::RichText::new(t).small().color(TEXT_WEAK);
+    if !info.buses.is_empty() {
+        let outs: Vec<String> = info
+            .buses
+            .iter()
+            .enumerate()
+            .map(|(k, b)| {
+                let pin = b.pin.map_or(String::new(), |p| format!("pin {p} · "));
+                let order = b.order.map_or(String::new(), |o| format!(" {}", leds::ORDERS[o]));
+                format!("S{} : {pin}{} LEDs ({}–{}){order}", k + 1, b.len, b.start, b.start + b.len - 1)
+            })
+            .collect();
+        ui.label(weak(format!("Dans le contrôleur  ·  {}", outs.join("  ·  "))));
+    }
+    match &info.seg_error {
+        Some(e) => {
+            ui.label(egui::RichText::new(format!("Segments non lus : {e}")).small().color(WARN));
+        }
+        None if info.segments.is_empty() => {}
+        None => {
+            let segs: Vec<String> = info
+                .segments
+                .iter()
+                .map(|g| {
+                    let name = if g.name.is_empty() { format!("Segment {}", g.id) } else { format!("« {} »", g.name) };
+                    format!("{name} {}–{}{}", g.start, g.stop - 1, if g.rev { " (à l'envers)" } else { "" })
+                })
+                .collect();
+            ui.label(weak(format!("Segments  ·  {}", segs.join("  ·  "))));
+        }
+    }
+    for w in info.warnings() {
+        ui.label(egui::RichText::new(with_icon(ic::WARNING, &w)).small().color(WARN));
     }
 }
 
@@ -5342,7 +5897,7 @@ fn groups_ui(ui: &mut egui::Ui, setup: &mut LedSetup, drag: &mut Option<(u8, Vec
     if !setup.groups.is_empty() {
         let loose = setup.fixtures.iter().filter(|f| !setup.groups.iter().any(|g| g.id == f.group)).count();
         if loose > 0 {
-            ui.label(egui::RichText::new(format!("{loose} élément(s) sans groupe : éteints pendant le scénario")).small().color(WARN));
+            ui.label(egui::RichText::new(format!("{loose} élément(s) sans groupe : chacun joue les effets comme un groupe à lui seul, après les groupes")).small().color(TEXT_WEAK));
         }
     }
 }

@@ -34,6 +34,7 @@ mod rhythm;
 mod road;
 mod room;
 mod screens;
+mod show;
 mod sketch;
 mod surface;
 mod theme;

@@ -32,6 +32,10 @@ pub struct Levels {
     pub band_levels: [f32; 3],
     /// Cadence de la grosse caisse, en secondes entre deux coups (0 : pas encore connue).
     pub kick_period: f32,
+    /// Volume réel, sans le gain automatique (0-1, pleine échelle) : lui seul dit qu'un passage
+    /// est plus calme que le reste du morceau, le gain automatique rattrapant tout en quelques
+    /// secondes.
+    pub raw: f32,
 }
 
 // ------------------------------------------------------------------ égaliseur
@@ -524,6 +528,7 @@ impl Analyzer {
         let release = (-dt / 0.15).exp();
         let smooth = |old: f32, new: f32| new.max(old * release);
         self.out.level = smooth(self.out.level, norm[0]);
+        self.out.raw = smooth(self.out.raw, rms[0].min(1.0));
         self.out.bass = smooth(self.out.bass, norm[1]);
         self.out.high = smooth(self.out.high, norm[2]);
         self.out.mid = smooth(self.out.mid, norm[3]);
@@ -832,6 +837,8 @@ pub struct Pulse {
     pub level: f32,
     pub bass: f32,
     pub high: f32,
+    /// Volume réel du son écouté, sans gain automatique (0 sans son écouté).
+    pub raw: f32,
 }
 
 pub struct Rhythm {
@@ -956,6 +963,7 @@ impl Rhythm {
                 }
                 let l = input.levels();
                 (pulse.level, pulse.bass, pulse.high) = (l.level, l.bass, l.high);
+                pulse.raw = l.raw;
                 // Chaque bande a ses attaques, quelle que soit la bande des temps.
                 let seen = self.seen_hits.unwrap_or(l.hits);
                 for (k, level) in l.band_levels.into_iter().enumerate() {

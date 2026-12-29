@@ -198,6 +198,9 @@ pub struct Controller {
     pub protocol: Protocol,
     /// PixLite : univers de la première LED, tel qu'on le saisit dans le PixLite.
     pub universe: u16,
+    /// LEDs réservées sur chaque sortie (0 ou absent : juste celles des éléments branchés). Lues
+    /// sur le contrôleur : la sortie suivante commence après, même si la fin du fil reste noire.
+    pub lens: Vec<u32>,
 }
 
 impl Default for Controller {
@@ -218,6 +221,7 @@ impl Controller {
             model: MODELS[model.min(MODELS.len() - 1)].0.into(),
             protocol: Protocol::Ddp,
             universe: 1,
+            lens: Vec::new(),
         }
     }
 
@@ -232,6 +236,7 @@ impl Controller {
     pub fn set_pixlite(&mut self, model: usize) {
         let (name, outputs) = PIXLITE_MODELS[model.min(PIXLITE_MODELS.len() - 1)];
         self.pins = vec![None; outputs];
+        self.lens.clear();
         self.model = name.into();
         if !self.is_pixlite() {
             self.protocol = Protocol::ArtNet;
@@ -243,8 +248,14 @@ impl Controller {
     pub fn set_wled(&mut self, model: usize) {
         let (name, pins) = MODELS[model.min(MODELS.len() - 1)];
         self.pins = pins.to_vec();
+        self.lens.clear();
         self.model = name.into();
         self.protocol = Protocol::Ddp;
+    }
+
+    /// LEDs réservées sur la sortie `o` (0 : aucune réserve).
+    pub fn reserved(&self, o: usize) -> usize {
+        self.lens.get(o).copied().unwrap_or(0) as usize
     }
 
     pub fn is_pixlite(&self) -> bool {
@@ -265,9 +276,12 @@ impl Controller {
                 .or_else(|| PIXLITE_MODELS.iter().find(|(_, n)| *n == self.pins.len()))
                 .map(|(name, _)| *name);
         }
+        // Le modèle choisi, tant que ses sorties sont bien celles du contrôleur (une lecture a pu
+        // les remplacer : afficher encore « 8 sorties » pour trois pins lues trompait).
+        let fits = |pins: &[Option<u8>]| pins == self.pins.as_slice() || (pins.len() == self.pins.len() && pins.iter().all(Option::is_none));
         MODELS
             .iter()
-            .find(|(name, _)| *name == self.model)
+            .find(|(name, pins)| *name == self.model && fits(pins))
             .or_else(|| MODELS.iter().find(|(_, pins)| *pins == self.pins.as_slice()))
             .map(|(name, _)| *name)
     }
@@ -350,6 +364,9 @@ pub struct Fixture {
     pub output: usize,
     /// Câblé depuis l'autre bout.
     pub reverse: bool,
+    /// LEDs laissées noires sur le fil avant cet élément (un bout de ruban caché, des LEDs
+    /// qu'aucun segment n'utilise dans le contrôleur).
+    pub gap: u32,
     /// Groupe de bandeaux (id, 0 : aucun) pour les scénarios.
     pub group: u32,
     /// Groupe d'objets de la scène (id, 0 : aucun).
@@ -375,6 +392,7 @@ impl Default for Fixture {
             controller: 1,
             output: 0,
             reverse: false,
+            gap: 0,
             group: 0,
             set: 0,
         }
@@ -820,7 +838,7 @@ pub fn spread_change(before: &Fixture, after: &Fixture, to: &mut Fixture) {
             }
         )*};
     }
-    same!(kind, rot, count, size, cols, rows, serpentine, turns, closed, controller, output, reverse, group, set);
+    same!(kind, rot, count, size, cols, rows, serpentine, turns, closed, controller, output, reverse, gap, group, set);
     for k in 0..3 {
         to.pos[k] += after.pos[k] - before.pos[k];
     }
@@ -2288,10 +2306,34 @@ pub enum ScenarioKind {
     FxPixels,
     /// Flammes qui montent avec les graves.
     FxFire,
+    /// Tunnel : anneaux de lumière qui filent de l'entrée vers le fond, un par temps.
+    TnRings,
+    /// Tunnel : traits de lumière qui foncent vers le fond en accélérant.
+    TnWarp,
+    /// Tunnel : bras de lumière qui s'enroulent autour des arches en avançant.
+    TnHelix,
+    /// Tunnel : toutes les couleurs enroulées en spirale, qui tournent doucement.
+    TnVortex,
+    /// Tunnel : à chaque temps, une onde part de l'entrée et traverse tout le tunnel.
+    TnShock,
+    /// Tunnel : le son file vers le fond, graves aux pieds des arches et aigus au sommet.
+    TnSound,
+    /// Tunnel : les arches se remplissent des pieds au sommet, l'une après l'autre.
+    TnGate,
+    /// Tunnel : un mur de lumière fait l'aller-retour dans la profondeur.
+    TnScan,
+    /// Tunnel : damier de deux couleurs qui s'inverse à chaque temps.
+    TnChecker,
+    /// Tunnel : une couleur remplit le tunnel arche après arche, puis une autre la chasse.
+    TnFill,
+    /// Tunnel : houle lente de lumière et de couleurs le long du tunnel.
+    TnTide,
+    /// Tunnel : à chaque temps, les arches claquent l'une après l'autre jusqu'au fond.
+    TnVolley,
 }
 
 impl ScenarioKind {
-    pub const ALL: [ScenarioKind; 76] = [
+    pub const ALL: [ScenarioKind; 88] = [
         ScenarioKind::Sequence,
         ScenarioKind::HeartBeat,
         ScenarioKind::Wave,
@@ -2368,7 +2410,29 @@ impl ScenarioKind {
         ScenarioKind::FxScan,
         ScenarioKind::FxPixels,
         ScenarioKind::FxFire,
+        ScenarioKind::TnRings,
+        ScenarioKind::TnWarp,
+        ScenarioKind::TnHelix,
+        ScenarioKind::TnVortex,
+        ScenarioKind::TnShock,
+        ScenarioKind::TnSound,
+        ScenarioKind::TnGate,
+        ScenarioKind::TnScan,
+        ScenarioKind::TnChecker,
+        ScenarioKind::TnFill,
+        ScenarioKind::TnTide,
+        ScenarioKind::TnVolley,
     ];
+
+    /// Effets pensés pour un tunnel : ils se jouent dans la profondeur de l'installation et
+    /// autour des arches, d'après la place réelle des LEDs (pas d'après les groupes).
+    pub fn tunnel(self) -> bool {
+        use ScenarioKind as K;
+        matches!(
+            self,
+            K::TnRings | K::TnWarp | K::TnHelix | K::TnVortex | K::TnShock | K::TnSound | K::TnGate | K::TnScan | K::TnChecker | K::TnFill | K::TnTide | K::TnVolley
+        )
+    }
 
     /// Effets qui clignotent fort : jamais tirés au hasard par l'enchaînement.
     pub fn harsh(self) -> bool {
@@ -2453,6 +2517,18 @@ impl ScenarioKind {
             ScenarioKind::FxScan => "Scanner sonore",
             ScenarioKind::FxPixels => "Pixels",
             ScenarioKind::FxFire => "Feu sonore",
+            ScenarioKind::TnRings => "Anneaux en enfilade",
+            ScenarioKind::TnWarp => "Hyperespace",
+            ScenarioKind::TnHelix => "Vrille",
+            ScenarioKind::TnVortex => "Spirale de couleurs",
+            ScenarioKind::TnShock => "Onde de choc",
+            ScenarioKind::TnSound => "Tunnel sonore",
+            ScenarioKind::TnGate => "Voûtes qui se ferment",
+            ScenarioKind::TnScan => "Aller-retour",
+            ScenarioKind::TnChecker => "Damier",
+            ScenarioKind::TnFill => "Remplissage",
+            ScenarioKind::TnTide => "Marée",
+            ScenarioKind::TnVolley => "Rafale d'arches",
         }
     }
 }
@@ -2468,10 +2544,30 @@ pub struct ScenarioSettings {
     pub chain: bool,
     pub chain_secs: f32,
     pub chain_fade: f32,
+    /// Enchaînement au hasard calé sur le tempo : un effet toutes les `chain_bars` mesures de
+    /// 4 temps, changé pile sur la mesure (0 : toutes les `chain_secs` secondes).
+    pub chain_bars: u32,
+    /// Scénario musical : les effets suivent les moments du morceau (break, montée, drop).
+    pub show: crate::show::Show,
     /// Palette de couleurs des scénarios.
     pub palette: Palette,
     /// Réglages de l'effet général.
     pub tune: Tune,
+}
+
+impl ScenarioSettings {
+    /// Ce que joue le lecteur calé sur la musique : le scénario musical, l'enchaînement au
+    /// hasard s'il est calé sur les mesures, ou rien (un seul effet, hasard à la seconde).
+    pub fn program(&self) -> crate::show::Program<'_> {
+        use crate::show::Program;
+        if self.show.on {
+            Program::Show(&self.show)
+        } else if self.chain && self.chain_bars > 0 {
+            Program::Random { bars: self.chain_bars, fade: self.chain_fade }
+        } else {
+            Program::Off
+        }
+    }
 }
 
 /// Scénario tel qu'il est écrit dans un fichier : avant les réglages par effet, `speed` et
@@ -2484,6 +2580,8 @@ struct ScenarioFile {
     chain: bool,
     chain_secs: f32,
     chain_fade: f32,
+    chain_bars: u32,
+    show: crate::show::Show,
     palette: Palette,
     tune: Tune,
     /// Anciens fichiers seulement (absents : NaN et 0). Pas d'`Option` : en RON, le format de
@@ -2495,7 +2593,19 @@ struct ScenarioFile {
 impl Default for ScenarioFile {
     fn default() -> Self {
         let d = ScenarioSettings::default();
-        Self { kind: d.kind, sync: d.sync, chain: d.chain, chain_secs: d.chain_secs, chain_fade: d.chain_fade, palette: d.palette, tune: d.tune, speed: f32::NAN, comets: 0 }
+        Self {
+            kind: d.kind,
+            sync: d.sync,
+            chain: d.chain,
+            chain_secs: d.chain_secs,
+            chain_fade: d.chain_fade,
+            chain_bars: d.chain_bars,
+            show: d.show,
+            palette: d.palette,
+            tune: d.tune,
+            speed: f32::NAN,
+            comets: 0,
+        }
     }
 }
 
@@ -2508,13 +2618,25 @@ impl From<ScenarioFile> for ScenarioSettings {
         if f.comets > 0 {
             tune.comets = f.comets;
         }
-        Self { kind: f.kind, sync: f.sync, chain: f.chain, chain_secs: f.chain_secs, chain_fade: f.chain_fade, palette: f.palette, tune }
+        let mut show = f.show;
+        show.sanitize();
+        Self { kind: f.kind, sync: f.sync, chain: f.chain, chain_secs: f.chain_secs, chain_fade: f.chain_fade, chain_bars: f.chain_bars.min(64), show, palette: f.palette, tune }
     }
 }
 
 impl Default for ScenarioSettings {
     fn default() -> Self {
-        Self { kind: ScenarioKind::Sequence, sync: true, chain: false, chain_secs: 30.0, chain_fade: 1.0, palette: Palette::Auto, tune: Tune::default() }
+        Self {
+            kind: ScenarioKind::Sequence,
+            sync: true,
+            chain: false,
+            chain_secs: 30.0,
+            chain_fade: 1.0,
+            chain_bars: 0,
+            show: crate::show::Show::default(),
+            palette: Palette::Auto,
+            tune: Tune::default(),
+        }
     }
 }
 
@@ -2606,6 +2728,9 @@ pub struct Knobs {
     pub spatial: bool,
     /// L'effet joue d'un groupe à l'autre (miroir entre les groupes).
     pub groups: bool,
+    /// L'effet se joue dans la profondeur d'un tunnel (sens du fond vers l'entrée, miroirs
+    /// entrée ↔ fond et gauche ↔ droite).
+    pub tunnel: bool,
 }
 
 impl Source {
@@ -2693,7 +2818,23 @@ impl Source {
                     K::FxScan => Knobs { size: Some("Taille du point"), ..k },
                     K::FxPixels => Knobs { density: Some("Part des LEDs allumées"), ..k },
                     K::FxFire => Knobs { size: Some("Hauteur des flammes"), ..k },
-
+                    _ => {
+                        let k = Knobs { along: false, groups: false, tunnel: true, ..k };
+                        match kind {
+                            K::TnRings => Knobs { size: Some("Épaisseur des anneaux"), density: Some("Nombre d'anneaux"), ..k },
+                            K::TnWarp => Knobs { size: Some("Longueur des traits"), density: Some("Nombre de traits"), ..k },
+                            K::TnHelix => Knobs { size: Some("Largeur des bras"), density: Some("Nombre de bras"), ..k },
+                            K::TnVortex => Knobs { size: Some("Étirement"), ..k },
+                            K::TnShock => Knobs { size: Some("Épaisseur de l'onde"), ..k },
+                            K::TnSound => Knobs { size: Some("Durée visible"), ..k },
+                            K::TnGate => Knobs { size: Some("Décalage entre les arches"), ..k },
+                            K::TnScan => Knobs { size: Some("Épaisseur du mur"), ..k },
+                            K::TnChecker => Knobs { size: Some("Taille des cases"), ..k },
+                            K::TnTide => Knobs { size: Some("Longueur de la houle"), ..k },
+                            K::TnVolley => Knobs { size: Some("Durée des éclats"), ..k },
+                            _ => k,
+                        }
+                    }
                 }
             }
             Source::VideoAverage | Source::Solid | Source::Identify | Source::Off => k,
@@ -2834,6 +2975,8 @@ pub struct Music {
     pub hist: [[f32; 3]; HIST],
     /// Chemin parcouru par le son : avance avec le volume, s'arrête dans le silence.
     pub flow: f32,
+    /// Consigne de l'enchaînement calé sur la musique (voir `show`), quand il joue.
+    pub cue: crate::show::Cue,
 }
 
 /// Longueur et cadence de l'historique du son (un peu plus d'une seconde).
@@ -2887,6 +3030,9 @@ fn scenario_color(
     // Bandeau : son numéro (pour son hasard à lui), sa place parmi ceux de son groupe (0-1),
     // son nombre de LEDs.
     (strip, sf, len): (u32, f32, usize),
+    // Tunnel : profondeur (0 : l'entrée, 1 : le fond), tour de l'arche (0 : au sol à gauche,
+    // 0,5 : au sommet, 1 : au sol à droite), écart entre deux arches (en profondeur).
+    [depth, around, step]: [f32; 3],
 ) -> [f32; 3] {
     use std::f32::consts::{PI, TAU};
     let level = m.level;
@@ -2945,6 +3091,15 @@ fn scenario_color(
         a + (b - a) * f
     };
     let idx = id & 0xFFFF;
+    // Tunnel : hauteur sur l'arche (0 aux pieds, 1 au sommet), et demi-largeur d'une onde qui
+    // traverse la profondeur (jamais plus fine que l'écart entre deux arches ne le permet).
+    let up = 1.0 - (2.0 * around - 1.0).abs();
+    let ring_w = (step * 0.7).clamp(0.04, 0.3);
+    // Couleur du `k`-ième tour : chacune loin de la précédente (pas du nombre d'or).
+    let next = |k: u32| {
+        let x = (k % 4096) as f32 * 0.381_966;
+        if auto { hue(x) } else { palette.at(x.fract()) }
+    };
     // Bruit lisse à deux dimensions : le long du bandeau, et dans le temps.
     let cloud = |x: f32, y: f32, seed: u32| {
         let (xi, xf) = (x.floor(), x - x.floor());
@@ -3581,6 +3736,116 @@ fn scenario_color(
             let heat = ((0.25 + 0.95 * now3[0]) * sz - u + flicker * 0.45).clamp(0.0, 1.0);
             scale(if auto { Palette::Fire.at(heat) } else { palette.at(heat) }, heat.powf(0.6))
         }
+        // ---- Tunnel : `depth` (0 : l'entrée, 1 : le fond), `around` (le tour de l'arche),
+        // `up` (0 aux pieds, 1 au sommet). Les largeurs suivent l'écart entre deux arches : une
+        // onde qui passe entre deux arches les éclaire toutes les deux, jamais le noir.
+        ScenarioKind::TnRings => {
+            // Un anneau entre à chaque temps ; il traverse en autant de temps qu'il y a d'anneaux.
+            let rings = count(2.0) as f32;
+            let x = depth * rings - t;
+            let k = x.floor();
+            let d = (x - k - 0.5).abs() / rings;
+            let b = gauss(d, ring_w * 0.85 * sz);
+            scale(col(-k * 0.19), b)
+        }
+        ScenarioKind::TnWarp => {
+            // Chaque couloir (une place sur l'arche) a ses traits, chacun à sa vitesse ; ils
+            // accélèrent en s'enfonçant, comme vus de l'intérieur.
+            let lanes = (12.0 * dn).round().clamp(2.0, 48.0);
+            let lane = (around * (lanes - 1.0)).round();
+            let across = gauss(around * (lanes - 1.0) - lane, 0.4);
+            let seed = lane as u32 * 31 + 5;
+            let mut best = 0.0f32;
+            for k in 0..2u32 {
+                let p = (secs * (0.3 + 0.45 * hash01(seed, k, 3)) * spd + hash01(seed, k, 4)).fract();
+                let head = p * (0.4 + p) * 1.1 - 0.1;
+                let trail = (0.12 + 0.3 * p) * sz + ring_w;
+                let d = head - depth;
+                if (0.0..trail).contains(&d) {
+                    best = best.max((1.0 - d / trail).powi(2));
+                }
+            }
+            let c = if auto { mix([90.0, 150.0, 255.0], [255.0; 3], best * best) } else { palette.at(hash01(seed, 2, 9)) };
+            scale(c, best * across)
+        }
+        ScenarioKind::TnHelix => {
+            // Les bras tournent autour des arches ; un tour de décalage de l'entrée au fond.
+            let arms = count(2.0).min(8) as f32;
+            let x = (around + depth - t * 0.25) * arms;
+            let k = x.round();
+            let b = gauss((x - k) / arms, 0.07 * sz);
+            scale(col(k.rem_euclid(arms) / arms + depth * 0.15), b)
+        }
+        ScenarioKind::TnVortex => {
+            let turn = around * 0.5 / sz + depth * 0.5 - t * 0.125;
+            let b = 0.4 + 0.6 * (0.5 + 0.5 * ((around * 2.0 + depth * 1.5 - t * 0.25) * TAU).sin());
+            scale(col(turn), b)
+        }
+        ScenarioKind::TnShock => {
+            // L'onde part sur le temps, arrive au fond avant le suivant, et laisse un sillage.
+            let age = t.rem_euclid(1.0);
+            let w = ring_w * sz;
+            let pos = age * (1.0 + 3.0 * w) / 0.85 - w;
+            let ring = gauss(depth - pos, w) * (1.0 - 0.5 * age);
+            let wake = if depth < pos { 0.45 * (-(pos - depth) / 0.35).exp() * (1.0 - age) } else { 0.0 };
+            let c = next(cyc(t));
+            lit(scale(c, ring + wake), scale([255.0; 3], ring * ring * 0.6))
+        }
+        ScenarioKind::TnSound => {
+            // L'entrée montre le son de l'instant, le fond celui d'il y a une seconde.
+            let s = spec(depth * (HIST - 1) as f32 * sz.min(1.0));
+            let v = band_at(s, up);
+            let c = if up < 0.5 { mix(tones[0], tones[1], up * 2.0) } else { mix(tones[1], tones[2], up * 2.0 - 1.0) };
+            scale(c, (v * 1.8).min(1.0).powf(1.2))
+        }
+        ScenarioKind::TnGate => {
+            // La lumière monte des deux pieds et se rejoint au sommet ; chaque arche en retard
+            // sur la précédente.
+            let fill = tri(t * 0.25 - depth * 0.5 * sz) * 1.2 - 0.05;
+            let edge = gauss(up - fill, 0.06);
+            let body = if up <= fill { 0.3 + 0.5 * fill.min(1.0) } else { 0.0 };
+            lit(scale(col(depth * 0.3 + t * 0.03), body), scale([255.0, 245.0, 230.0], edge))
+        }
+        ScenarioKind::TnScan => {
+            // Quatre temps dans un sens, quatre dans l'autre ; la traîne reste derrière le mur.
+            let x = (t * 0.25).rem_euclid(2.0);
+            let (pos, dir) = if x > 1.0 { (2.0 - x, -1.0) } else { (x, 1.0) };
+            let d = (pos - depth) * dir;
+            let w = ring_w * 0.85 * sz;
+            let head = gauss(d, w);
+            let b = if d > 0.0 { head.max(0.55 * (-d / 0.22).exp()) } else { head };
+            lit(scale(col(t * 0.03), b), scale([255.0; 3], head * head * 0.5))
+        }
+        ScenarioKind::TnChecker => {
+            let cells = (4.0 / sz).round().clamp(1.0, 24.0);
+            let row = (depth / step.max(1e-3) + 0.5).floor();
+            let cell = (around * cells).floor().min(cells - 1.0);
+            let beat = t.floor();
+            let on = ((row + cell + beat) as i64).rem_euclid(2) == 0;
+            let hit = 0.4 + 0.6 * (-t.rem_euclid(1.0) * 2.5).exp();
+            if on { scale(col(beat * 0.07), hit) } else { scale(col(beat * 0.07 + 0.5), 0.1) }
+        }
+        ScenarioKind::TnFill => {
+            // Quatre temps par couleur : le front arrive au fond aux quatre cinquièmes.
+            let cycle = t / 4.0;
+            let w = ring_w * 0.6;
+            let front = cycle.rem_euclid(1.0) * 1.25 * (1.0 + 2.0 * w) - w;
+            let c = if depth <= front { next(cyc(cycle)) } else { next(cyc(cycle - 1.0)) };
+            lit(scale(c, 0.8), scale([255.0; 3], gauss(depth - front, w) * 0.9))
+        }
+        ScenarioKind::TnTide => {
+            let s = secs * spd * 0.25;
+            let swell = 0.5 + 0.5 * ((depth * 1.5 / sz - s) * TAU).sin();
+            let ripple = 0.5 + 0.5 * ((depth * 0.7 + up * 0.5 + s * 0.6) * TAU).sin();
+            scale(col(depth * 0.35 / sz + up * 0.1 - s * 0.2), 0.25 + 0.55 * swell + 0.2 * ripple)
+        }
+        ScenarioKind::TnVolley => {
+            // L'arche du fond claque un demi-temps après celle de l'entrée.
+            let d = t.rem_euclid(1.0) - depth * 0.5;
+            let b = if d >= 0.0 { (-d * 9.0 / sz).exp() } else { 0.0 };
+            let c = col(cyc(t) as f32 * 0.11 + depth * 0.15);
+            scale(mix(c, [255.0; 3], b * b), b)
+        }
     }
 }
 
@@ -3628,6 +3893,134 @@ pub struct Led {
     /// Contrôleur (index dans `controllers`) et adresse de la LED chez lui.
     pub controller: Option<usize>,
     pub address: usize,
+    /// Place dans le tunnel que forme l'installation (voir `tunnel_coords`) : profondeur (0 :
+    /// l'entrée, 1 : le fond) et tour de l'arche (0 : au sol à gauche, 0,5 : au sommet, 1 : au
+    /// sol à droite).
+    pub tunnel: [f32; 2],
+}
+
+/// Repère « tunnel » des LEDs, pour les effets qui courent dans la profondeur d'une enfilade
+/// d'arches. L'axe du tunnel est perpendiculaire aux arches : chaque élément vote pour la
+/// direction horizontale à laquelle son plan fait face (ou, s'il est droit, pour la sienne :
+/// une bande au sol longe le tunnel), au poids de ses LEDs. Sans vote (des colonnes) : la
+/// direction où les éléments s'étalent le plus ; à défaut, la profondeur de la salle.
+/// Tout vient de la position réelle des LEDs : arches en deux moitiés, câblées dans un sens ou
+/// l'autre, bandes au sol, tunnel tourné dans la salle… jouent ensemble sans réglage.
+fn tunnel_coords(leds: &mut [Led]) {
+    if leds.is_empty() {
+        return;
+    }
+    // Plages des éléments (leurs LEDs se suivent) et leurs centres.
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (i, l) in leds.iter().enumerate() {
+        match spans.last_mut() {
+            Some(s) if leds[s.0].fixture == l.fixture => s.1 = i + 1,
+            _ => spans.push((i, i + 1)),
+        }
+    }
+    let centres: Vec<[f32; 3]> = spans
+        .iter()
+        .map(|&(a, b)| {
+            let n = (b - a) as f32;
+            [0, 1, 2].map(|k| leds[a..b].iter().map(|l| l.pos[k]).sum::<f32>() / n)
+        })
+        .collect();
+    // Votes, en angle doublé : une direction et son opposée disent le même axe.
+    let (mut vx, mut vz) = (0.0f32, 0.0f32);
+    for &(a, b) in &spans {
+        let n = b - a;
+        if n < 3 {
+            continue;
+        }
+        let (p0, p1, p2, p3) = (leds[a].pos, leds[a + n / 3].pos, leds[a + 2 * n / 3].pos, leds[b - 1].pos);
+        let sub = |u: [f32; 3], v: [f32; 3]| [u[0] - v[0], u[1] - v[1], u[2] - v[2]];
+        let normal = cross3(sub(p1, p0), sub(p2, p0));
+        let along = sub(p3, p0);
+        let len = |v: [f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        // Élément plan (arche, anneau, matrice) : la normale de son plan ; droit : sa direction.
+        let dir = if len(normal) > 0.05 * len(sub(p1, p0)) * len(sub(p2, p0)) { normal } else { along };
+        let h = (dir[0] * dir[0] + dir[2] * dir[2]).sqrt();
+        // Presque vertical (une colonne, une arche couchée) : pas d'avis.
+        if h < 0.5 * len(dir) || h < 1e-6 {
+            continue;
+        }
+        let ang = dir[2].atan2(dir[0]) * 2.0;
+        vx += ang.cos() * n as f32;
+        vz += ang.sin() * n as f32;
+    }
+    let nc = centres.len() as f32;
+    let mid = [0, 2].map(|k| centres.iter().map(|c| c[k]).sum::<f32>() / nc);
+    let mut axis = if vx.hypot(vz) > 1e-3 {
+        let a = vz.atan2(vx) * 0.5;
+        [a.cos(), a.sin()]
+    } else {
+        // Étalement des centres : l'axe s'il est net, sinon la profondeur de la salle.
+        let (mut sxx, mut szz, mut sxz) = (0.0f32, 0.0f32, 0.0f32);
+        for c in &centres {
+            let (x, z) = (c[0] - mid[0], c[2] - mid[1]);
+            sxx += x * x;
+            szz += z * z;
+            sxz += x * z;
+        }
+        let a = 0.5 * (2.0 * sxz).atan2(sxx - szz);
+        let (major, minor) = {
+            let (c, s) = (a.cos(), a.sin());
+            (sxx * c * c + 2.0 * sxz * c * s + szz * s * s, sxx * s * s - 2.0 * sxz * c * s + szz * c * c)
+        };
+        if major > 1e-4 && major > minor * 1.3 { [a.cos(), a.sin()] } else { [0.0, 1.0] }
+    };
+    // Sens : de l'avant de la salle vers le fond ; en travers, de gauche à droite.
+    if axis[1] < -0.2 || (axis[1].abs() <= 0.2 && axis[0] < 0.0) {
+        axis = [-axis[0], -axis[1]];
+    }
+    let floor = leds.iter().map(|l| l.pos[1]).fold(f32::MAX, f32::min);
+    let top = leds.iter().map(|l| l.pos[1]).fold(f32::MIN, f32::max);
+    // À droite de l'axe quand on regarde vers le fond : positif.
+    let side_of = |l: &Led| (l.pos[0] - mid[0]) * axis[1] - (l.pos[2] - mid[1]) * axis[0];
+    // Tout dans l'axe (une rangée de colonnes) : pas de tour d'arche, la hauteur en tient lieu.
+    let wide = leds.iter().map(|l| side_of(l).abs()).fold(0.0f32, f32::max);
+    let flat = wide < 0.25 * (top - floor);
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    for l in leds.iter_mut() {
+        let (x, z) = (l.pos[0] - mid[0], l.pos[2] - mid[1]);
+        let depth = x * axis[0] + z * axis[1];
+        let (side, h) = (side_of(l), (l.pos[1] - floor).max(0.0));
+        lo = lo.min(depth);
+        hi = hi.max(depth);
+        let around = if flat { 0.5 * h / (top - floor).max(1e-3) } else { h.atan2(-side) / std::f32::consts::PI };
+        l.tunnel = [depth, around.clamp(0.0, 1.0)];
+    }
+    let span = hi - lo;
+    for l in leds.iter_mut() {
+        l.tunnel[0] = if span > 1e-3 { (l.tunnel[0] - lo) / span } else { 0.5 };
+    }
+}
+
+/// Écart entre deux arches, en profondeur de tunnel (0-1) : celui des éléments qui tiennent
+/// chacun à une seule profondeur (arches, colonnes), pas des bandes qui longent le tunnel.
+/// Sans au moins deux profondeurs : un huitième.
+fn tunnel_step(leds: &[Led]) -> f32 {
+    let mut depths: Vec<f32> = Vec::new();
+    let mut i = 0;
+    while i < leds.len() {
+        let fixture = leds[i].fixture;
+        let (mut lo, mut hi, mut j) = (f32::MAX, f32::MIN, i);
+        while j < leds.len() && leds[j].fixture == fixture {
+            lo = lo.min(leds[j].tunnel[0]);
+            hi = hi.max(leds[j].tunnel[0]);
+            j += 1;
+        }
+        if hi - lo < 0.03 {
+            depths.push((lo + hi) * 0.5);
+        }
+        i = j;
+    }
+    depths.sort_by(f32::total_cmp);
+    depths.dedup_by(|a, b| (*a - *b).abs() < 0.01);
+    match depths.len() {
+        0 | 1 => 0.125,
+        n => ((depths[n - 1] - depths[0]) / (n - 1) as f32).clamp(0.01, 1.0),
+    }
 }
 
 /// Sorties d'un contrôleur, au sens de WLED : (sortie, première LED, nombre de LEDs).
@@ -3650,6 +4043,7 @@ impl LedSetup {
             if c.pins.is_empty() {
                 c.pins.push(None);
             }
+            c.lens.truncate(c.pins.len());
         }
         let mut seen = std::collections::HashSet::new();
         for f in &mut self.fixtures {
@@ -4025,11 +4419,14 @@ impl LedSetup {
             let start = l.total;
             for (i, f) in self.fixtures.iter().enumerate() {
                 if f.controller == c.id && f.output.min(last) == o {
+                    l.total += f.gap.min(MAX_COUNT) as usize;
                     let n = f.led_count();
                     l.fixtures.push((i, l.total, n));
                     l.total += n;
                 }
             }
+            // LEDs réservées (lues sur le contrôleur) : la sortie suivante commence après elles.
+            l.total = l.total.max(start + c.reserved(o));
             if l.total > start {
                 l.outputs.push((o, start, l.total - start));
             }
@@ -4056,9 +4453,11 @@ impl LedSetup {
                     index: i,
                     controller: a.map(|a| a.0),
                     address: a.map_or(0, |a| a.1 + i),
+                    tunnel: [0.5, 0.5],
                 });
             }
         }
+        tunnel_coords(&mut leds);
         // Image calée sur un écran : chaque LED prend le point de l'écran qui lui fait face.
         if let Some(screen) = self.image_on.and_then(|id| self.surfaces.iter().find(|s| s.id == id)) {
             for led in &mut leds {
@@ -4218,7 +4617,9 @@ pub fn colors(
     // Temps des scénarios, avant la vitesse propre à chaque effet.
     let t_base = if sc.sync { music.beat } else { time * 2.0 };
     // Enchaînement : un scénario tiré au hasard par tranche de temps, avec un fondu.
-    let (kind, fade) = if sc.chain {
+    // (Calé sur les mesures, ou scénario musical : c'est la consigne `cue` qui dit quoi jouer.)
+    let cue = music.cue;
+    let (kind, fade) = if sc.chain && !cue.on {
         let secs = sc.chain_secs.max(3.0);
         let block = (time / secs).floor() as u32;
         // Les effets qui clignotent fort ne sont jamais tirés au hasard.
@@ -4252,6 +4653,7 @@ pub fn colors(
     };
     let n_fix = setup.fixtures.len().max(1);
     let sound = setup.sound.factor(&music);
+    let step = tunnel_step(leds);
     // Effet propre à chaque groupe de bandeaux (s'il en a un).
     let effect_of: Vec<Option<&GroupEffect>> = setup
         .fixtures
@@ -4301,7 +4703,34 @@ pub fn colors(
                         // Place du bandeau parmi ceux de son groupe (les bandeaux décalés).
                         let sf = inner.get(l.fixture).map_or(0.0, |&(r, m)| r as f32 / m.max(1) as f32);
                         let spot = (l.fixture as u32, if fx.is_some() { 0.0 } else { sf }, span);
-                        scenario_color(tn, k, p, g, n, u, id, t_base * tn.speed, time, &music, spot).map(|v| v * f)
+                        // Tunnel : du fond vers l'entrée, puis les miroirs entrée ↔ fond et gauche ↔ droite.
+                        let mut tun = [l.tunnel[0], l.tunnel[1], step];
+                        if tn.reverse {
+                            tun[0] = 1.0 - tun[0];
+                        }
+                        if mir.groups {
+                            tun[0] = fold(tun[0]);
+                            tun[2] *= 2.0;
+                        }
+                        if mir.x {
+                            tun[1] = fold(tun[1]) * 0.5;
+                        }
+                        if cue.on && fx.is_none() {
+                            // Enchaînement calé sur la musique : l'effet du moment, fondu avec celui
+                            // qu'il remplace ; paillettes de la montée, éclair du drop.
+                            let own = |q: Palette| if q == Palette::Auto { p } else { q };
+                            let mut c = scenario_color(tn, cue.kind, own(cue.palette), g, n, u, id, cue.t * tn.speed, time, &music, spot, tun);
+                            if cue.mix < 1.0 {
+                                let old = scenario_color(tn, cue.prev, own(cue.prev_palette), g, n, u, id, cue.prev_t * tn.speed, time, &music, spot, tun);
+                                c = [0, 1, 2].map(|i| old[i] + (c[i] - old[i]) * cue.mix);
+                            }
+                            if cue.sparkle > 0.0 && hash01(id, (time * 30.0) as u32, 91) < cue.sparkle * 0.1 {
+                                c = [255.0; 3];
+                            }
+                            c.map(|v| (v + (255.0 - v) * cue.flash) * cue.brightness)
+                        } else {
+                            scenario_color(tn, k, p, g, n, u, id, t_base * tn.speed, time, &music, spot, tun).map(|v| v * f)
+                        }
                     }
                     None => [0.0; 3],
                 },
@@ -4602,30 +5031,196 @@ fn dechunk(mut b: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Une sortie LED configurée dans WLED (un « bus »).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WledBus {
+    /// Pin de données (aucune : sortie réseau, ou pins illisibles).
+    pub pin: Option<u8>,
+    /// Première LED et nombre de LEDs, dans la numérotation du contrôleur.
+    pub start: usize,
+    pub len: usize,
+    /// Ordre des couleurs (index dans `ORDERS`), s'il est de ceux qu'on connaît.
+    pub order: Option<usize>,
+    /// Type de LED au sens de WLED (22 : WS2812, 30 : SK6812 RGBW, 80 et plus : sortie réseau…).
+    pub kind: u8,
+}
+
+/// Un segment de WLED : une plage de LEDs, nommée ou non.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WledSegment {
+    pub id: u32,
+    pub start: usize,
+    pub stop: usize,
+    /// Nom donné dans WLED (vide : aucun).
+    pub name: String,
+    /// Joué depuis l'autre bout.
+    pub rev: bool,
+}
+
+/// Un élément LED à créer, ou à mettre à jour, pour reproduire ce qui est configuré dans un
+/// contrôleur : un segment, ou la part d'un segment qui tient sur une sortie.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WledItem {
+    pub name: String,
+    /// Le nom vient de WLED (sinon : « Segment 3 », fabriqué ici).
+    pub named: bool,
+    /// Sortie (rang dans `WledInfo::buses`).
+    pub bus: usize,
+    /// LEDs laissées noires avant lui sur sa sortie, et son nombre de LEDs.
+    pub gap: usize,
+    pub len: usize,
+    pub reverse: bool,
+}
+
 /// Ce que dit un contrôleur WLED de lui-même.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct WledInfo {
     pub name: String,
     pub version: String,
     pub arch: String,
     pub leds: u64,
-    /// Pin et longueur de chaque sortie configurée.
-    pub outputs: Vec<(Option<u8>, u64)>,
+    /// Sorties configurées, dans l'ordre des adresses.
+    pub buses: Vec<WledBus>,
+    /// Segments actifs, dans l'ordre des adresses.
+    pub segments: Vec<WledSegment>,
     pub order: Option<usize>,
     /// Fabricant annoncé (« WLED », ou la marque d'un contrôleur vendu avec WLED) et produit.
     pub brand: String,
     pub product: String,
     /// Les sorties n'ont pas pu être lues (le contrôleur répond, mais pas sa configuration) : pourquoi.
     pub cfg_error: Option<String>,
+    /// Les segments n'ont pas pu être lus : pourquoi.
+    pub seg_error: Option<String>,
+    /// Matrice 2D (largeur, hauteur) : ses segments sont des rectangles, pas des plages de LEDs.
+    pub matrix: Option<(u32, u32)>,
+    /// Réglages de WLED qui déplacent les couleurs reçues en direct : affichage sur le seul
+    /// segment principal, et décalage de la première LED.
+    pub main_only: bool,
+    pub offset: i64,
 }
 
 impl WledInfo {
     pub fn summary(&self) -> String {
-        let base = format!("{} · WLED {} · {} · {} LEDs sur {} sortie(s)", self.name, self.version, self.arch, self.leds, self.outputs.len());
+        let base = format!("{} · WLED {} · {} · {} LEDs sur {} sortie(s)", self.name, self.version, self.arch, self.leds, self.buses.len());
         match &self.cfg_error {
             Some(e) => format!("{base} — sorties et pins non lues : {e}"),
-            None => base,
+            None if self.segments.is_empty() => base,
+            None => format!("{base} · {} segment(s)", self.segments.len()),
         }
+    }
+
+    /// Déchiffre `/json/info`, `/json/cfg` et `/json/state` (les deux derniers peuvent manquer).
+    pub fn parse(info: &Value, cfg: &Value, state: &Value) -> Self {
+        let num = |v: &Value| v.as_u64().map_or(0, |n| n as usize);
+        let mut buses: Vec<WledBus> = cfg["hw"]["led"]["ins"]
+            .as_array()
+            .map(|ins| {
+                ins.iter()
+                    .map(|b| {
+                        let kind = b["type"].as_u64().unwrap_or(22).min(255) as u8;
+                        WledBus {
+                            // Sortie réseau : ses « pins » sont les octets d'une adresse IP.
+                            pin: if kind >= 80 { None } else { b["pin"][0].as_u64().and_then(|p| u8::try_from(p).ok()) },
+                            start: num(&b["start"]),
+                            len: num(&b["len"]),
+                            // Les quatre bits du haut : échange du canal blanc.
+                            order: b["order"].as_u64().map(|o| (o & 15) as usize).filter(|o| *o < ORDERS.len()),
+                            kind,
+                        }
+                    })
+                    .filter(|b| b.len > 0)
+                    .collect()
+            })
+            .unwrap_or_default();
+        buses.sort_by_key(|b| b.start);
+        let mut segments: Vec<WledSegment> = state["seg"]
+            .as_array()
+            .map(|segs| {
+                segs.iter()
+                    .enumerate()
+                    .map(|(k, g)| WledSegment {
+                        id: g["id"].as_u64().map_or(k as u32, |v| v as u32),
+                        start: num(&g["start"]),
+                        stop: num(&g["stop"]),
+                        name: g["n"].as_str().unwrap_or("").trim().to_owned(),
+                        rev: g["rev"].as_bool().unwrap_or(false),
+                    })
+                    .filter(|g| g.stop > g.start)
+                    .collect()
+            })
+            .unwrap_or_default();
+        segments.sort_by_key(|g| (g.start, g.id));
+        let m = &info["leds"]["matrix"];
+        let live = &cfg["if"]["live"];
+        Self {
+            name: info["name"].as_str().unwrap_or("WLED").to_owned(),
+            version: info["ver"].as_str().unwrap_or("?").to_owned(),
+            arch: info["arch"].as_str().unwrap_or("?").to_owned(),
+            leds: info["leds"]["count"].as_u64().unwrap_or(0),
+            order: buses.first().and_then(|b| b.order),
+            buses,
+            segments,
+            brand: info["brand"].as_str().unwrap_or("WLED").to_owned(),
+            product: info["product"].as_str().unwrap_or("").to_owned(),
+            cfg_error: None,
+            seg_error: None,
+            matrix: m["w"].as_u64().zip(m["h"].as_u64()).map(|(w, h)| (w as u32, h as u32)).filter(|&(w, h)| w > 0 && h > 1),
+            main_only: live["mso"].as_bool().unwrap_or(false),
+            offset: live["offset"].as_i64().unwrap_or(0),
+        }
+    }
+
+    /// Les éléments LED que décrit cette configuration, dans l'ordre des adresses : un par
+    /// segment et par sortie qu'il occupe (un segment à cheval sur deux sorties donne deux
+    /// éléments : un élément n'est branché que sur une sortie). Sans segment lisible, ou sur une
+    /// matrice : un élément par sortie. Les LEDs qu'aucun segment n'utilise restent noires
+    /// (`gap`), celles qu'un segment reprend à un autre ne sont comptées qu'une fois.
+    pub fn items(&self) -> Vec<WledItem> {
+        let whole = self.segments.is_empty() || self.matrix.is_some();
+        let mut out = Vec::new();
+        for (b, bus) in self.buses.iter().enumerate() {
+            let (lo, hi) = (bus.start, bus.start + bus.len);
+            if whole {
+                out.push(WledItem { name: format!("Sortie {}", b + 1), named: false, bus: b, gap: 0, len: bus.len, reverse: false });
+                continue;
+            }
+            let mut cursor = lo;
+            for g in &self.segments {
+                let (a, z) = (g.start.max(lo).max(cursor), g.stop.min(hi));
+                if z <= a {
+                    continue;
+                }
+                // Segment à cheval sur plusieurs sorties : la sortie est dite dans le nom.
+                let split = g.start < lo || g.stop > hi;
+                let base = if g.name.is_empty() { format!("Segment {}", g.id) } else { g.name.clone() };
+                out.push(WledItem {
+                    name: if split { format!("{base} · S{}", b + 1) } else { base },
+                    named: !g.name.is_empty(),
+                    bus: b,
+                    gap: a - cursor,
+                    len: z - a,
+                    reverse: g.rev,
+                });
+                cursor = z;
+            }
+        }
+        out
+    }
+
+    /// Ce qui, dans les réglages du contrôleur, empêche les couleurs envoyées d'arriver à la
+    /// bonne LED (à corriger dans WLED : Config > Sync Interfaces > Realtime).
+    pub fn warnings(&self) -> Vec<String> {
+        let mut w = Vec::new();
+        if self.main_only {
+            w.push("WLED n'affiche les couleurs reçues que sur son segment principal (« Use main segment only ») : décochez cette option dans Config > Sync Interfaces > Realtime.".to_owned());
+        }
+        if self.offset != 0 {
+            w.push(format!("WLED décale les couleurs reçues de {} LED(s) (« Realtime LED offset ») : remettez 0 dans Config > Sync Interfaces > Realtime.", self.offset));
+        }
+        if let Some((w2, h)) = self.matrix {
+            w.push(format!("Matrice {w2} × {h} : ses segments sont des rectangles, l'import crée un élément par sortie."));
+        }
+        w
     }
 }
 
@@ -4643,21 +5238,215 @@ fn read_controller_with(host: &str, info: &Value) -> Result<WledInfo> {
         Ok(v) => (v, Some("la configuration reçue ne contient pas de sorties LED".to_owned())),
         Err(e) => (Value::Null, Some(format!("{e:#}"))),
     };
-    let ins = cfg["hw"]["led"]["ins"].as_array().cloned().unwrap_or_default();
-    Ok(WledInfo {
-        name: info["name"].as_str().unwrap_or("WLED").to_owned(),
-        version: info["ver"].as_str().unwrap_or("?").to_owned(),
-        arch: info["arch"].as_str().unwrap_or("?").to_owned(),
-        leds: info["leds"]["count"].as_u64().unwrap_or(0),
-        outputs: ins
-            .iter()
-            .map(|i| (i["pin"][0].as_u64().and_then(|p| u8::try_from(p).ok()), i["len"].as_u64().unwrap_or(0)))
-            .collect(),
-        order: ins.first().and_then(|i| i["order"].as_u64()).map(|o| (o & 15) as usize).filter(|o| *o < ORDERS.len()),
-        brand: info["brand"].as_str().unwrap_or("WLED").to_owned(),
-        product: info["product"].as_str().unwrap_or("").to_owned(),
-        cfg_error,
-    })
+    let (state, seg_error) = match http_json(host, "/json/state", None, t) {
+        Ok(v) if v["seg"].is_array() => (v, None),
+        Ok(_) => (Value::Null, Some("l'état reçu ne contient pas de segments".to_owned())),
+        Err(e) => (Value::Null, Some(format!("{e:#}"))),
+    };
+    Ok(WledInfo { cfg_error, seg_error, ..WledInfo::parse(info, &cfg, &state) })
+}
+
+/// Bilan d'un import depuis un contrôleur : éléments créés (id), mis à jour, débranchés.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WledImport {
+    pub created: Vec<u32>,
+    pub updated: usize,
+    pub unplugged: usize,
+    /// Le rangement par nom a été coupé : l'ordre des éléments suit celui du fil.
+    pub sort_off: bool,
+    /// Pour chaque segment importé, dans l'ordre : l'élément de la scène qu'il met à jour
+    /// (son nom et son nombre de LEDs d'avant), ou rien s'il en crée un.
+    pub matched: Vec<Option<(String, u32)>>,
+}
+
+impl LedSetup {
+    /// Reporte sur le contrôleur `id` ce qui vient d'être lu : pins, ordre des couleurs et LEDs
+    /// réservées de chaque sortie. Les éléments déjà branchés gardent leur pin : avant, les pins
+    /// lues remplaçaient la liste telle quelle, et les éléments branchés sur une sortie que le
+    /// contrôleur n'avait pas se retrouvaient tous sur la dernière.
+    /// Renvoie, pour chaque sortie lue (dans l'ordre des adresses), son rang chez nous.
+    pub fn apply_wled(&mut self, id: u32, info: &WledInfo) -> Vec<usize> {
+        let Some(ci) = self.controller_index(id) else { return Vec::new() };
+        if let Some(o) = info.order {
+            self.controllers[ci].order = o;
+        }
+        if info.buses.is_empty() {
+            return Vec::new();
+        }
+        let old = self.controllers[ci].pins.clone();
+        let place = |pin: Option<u8>| pin.and_then(|p| old.iter().position(|q| *q == Some(p)));
+        // Les sorties lues se retrouvent dans notre liste, dans le même ordre : la liste (celle
+        // d'un modèle, dans l'ordre de son bornier) est gardée, seules les longueurs changent.
+        let found: Vec<Option<usize>> = info.buses.iter().map(|b| place(b.pin)).collect();
+        let kept = found.iter().all(Option::is_some) && found.windows(2).all(|w| w[0] < w[1]);
+        let c = &mut self.controllers[ci];
+        if kept {
+            c.lens = vec![0; old.len()];
+            let map: Vec<usize> = found.into_iter().flatten().collect();
+            for (b, &o) in info.buses.iter().zip(&map) {
+                c.lens[o] = b.len as u32;
+            }
+            return map;
+        }
+        // Sinon notre liste n'était pas celle de ce contrôleur (autre modèle, pins inconnues) :
+        // elle devient la sienne, dans l'ordre de ses adresses. Chaque ancienne sortie va là où
+        // est sa pin ; sinon elle garde son rang, s'il est libre (la deuxième reste la deuxième).
+        let n = info.buses.len();
+        let mut pins: Vec<Option<u8>> = info.buses.iter().map(|b| b.pin).collect();
+        let mut lens: Vec<u32> = info.buses.iter().map(|b| b.len as u32).collect();
+        let by_pin: Vec<Option<usize>> = old.iter().map(|pin| pin.and_then(|p| pins[..n].iter().position(|q| *q == Some(p)))).collect();
+        let mut moved: Vec<usize> = Vec::with_capacity(old.len());
+        for (o, pin) in old.iter().enumerate() {
+            let at = match by_pin[o] {
+                Some(k) => k,
+                None if o < n && !by_pin.contains(&Some(o)) => o,
+                // Sortie que le contrôleur n'a pas : gardée au bout si des éléments y sont branchés.
+                None if self.fixtures.iter().any(|f| f.controller == id && f.output.min(old.len() - 1) == o) => {
+                    pins.push(*pin);
+                    lens.push(0);
+                    pins.len() - 1
+                }
+                None => usize::MAX,
+            };
+            moved.push(at);
+        }
+        for f in self.fixtures.iter_mut().filter(|f| f.controller == id) {
+            let to = moved[f.output.min(old.len() - 1)];
+            if to != usize::MAX {
+                f.output = to;
+            }
+        }
+        let c = &mut self.controllers[ci];
+        c.pins = pins;
+        c.lens = lens;
+        // La liste n'est plus celle du modèle choisi (sauf un modèle aux pins « à lire », qui
+        // vient justement de les recevoir).
+        if !MODELS.iter().any(|(name, p)| *name == c.model && p.len() == c.pins.len() && p.iter().all(Option::is_none)) {
+            c.model.clear();
+        }
+        (0..n).collect()
+    }
+
+    /// Reproduit dans la scène ce qui est configuré dans le contrôleur `id` : un élément LED par
+    /// segment (voir `WledInfo::items`), branché à la bonne sortie, dans l'ordre du fil. Un
+    /// élément déjà branché au même rang de la même sortie (ou de même nom) est mis à jour : il
+    /// garde sa forme et sa place dans la scène. Les nouveaux sont des colonnes posées côte à
+    /// côte à partir de `at`. Les éléments en trop sont débranchés, pas supprimés.
+    pub fn import_wled(&mut self, id: u32, info: &WledInfo, at: [f32; 3]) -> WledImport {
+        let outs = self.apply_wled(id, info);
+        let mut res = WledImport::default();
+        let Some(ci) = self.controller_index(id) else { return res };
+        if outs.is_empty() {
+            return res;
+        }
+        let items = info.items();
+        // Éléments déjà branchés, dans l'ordre du fil (identifiants), sortie par sortie.
+        let mut free: Vec<(usize, u32)> = self.layout(ci).fixtures.iter().map(|&(fi, _, _)| (self.fixtures[fi].output, self.fixtures[fi].id)).collect();
+        let mut order: Vec<u32> = Vec::with_capacity(items.len());
+        let mut spot = 0;
+        for it in &items {
+            let out = outs[it.bus];
+            let same_name = |fid: u32| self.fixtures.iter().any(|f| f.id == fid && f.name.trim().eq_ignore_ascii_case(it.name.trim()));
+            // Même nom d'abord ; sinon le premier encore libre de cette sortie.
+            let hit = free.iter().position(|&(_, fid)| same_name(fid)).or_else(|| free.iter().position(|&(o, _)| o == out));
+            let fid = match hit {
+                Some(k) => {
+                    res.updated += 1;
+                    let fid = free.remove(k).1;
+                    res.matched.push(self.fixtures.iter().find(|f| f.id == fid).map(|f| (f.name.clone(), f.led_count() as u32)));
+                    fid
+                }
+                None => {
+                    res.matched.push(None);
+                    let fid = self.next_fixture_id();
+                    let mut f = Fixture::new(FixtureKind::Column, fid, it.name.clone());
+                    f.pos = [at[0] + 0.5 * spot as f32, at[1], at[2]];
+                    // Hauteur à 30 LEDs par mètre, faute de mieux : on la règle ensuite.
+                    f.size[0] = (it.len as f32 / 30.0).clamp(0.5, 3.0);
+                    spot += 1;
+                    self.fixtures.push(f);
+                    res.created.push(fid);
+                    fid
+                }
+            };
+            let f = self.fixtures.iter_mut().find(|f| f.id == fid).unwrap();
+            // Un nom donné dans WLED remplace le nôtre ; « Segment 3 » ne remplace rien.
+            if it.named {
+                f.name = it.name.clone();
+            }
+            f.controller = id;
+            f.output = out;
+            f.gap = it.gap as u32;
+            f.reverse = it.reverse;
+            match f.kind {
+                // Matrice : ses lignes suivent si la largeur tombe juste ; sinon c'est une bande.
+                FixtureKind::Matrix if it.len as u32 % f.cols.max(1) == 0 => f.rows = it.len as u32 / f.cols.max(1),
+                FixtureKind::Matrix => {
+                    f.kind = FixtureKind::Strip;
+                    f.count = (it.len as u32).clamp(1, MAX_COUNT);
+                }
+                _ => f.count = (it.len as u32).clamp(1, MAX_COUNT),
+            }
+            order.push(fid);
+        }
+        // Éléments en trop : débranchés (ils restent dans la scène).
+        for (_, fid) in free {
+            if let Some(f) = self.fixtures.iter_mut().find(|f| f.id == fid) {
+                f.controller = 0;
+                res.unplugged += 1;
+            }
+        }
+        // L'ordre de la liste est l'ordre sur le fil : les éléments du contrôleur se suivent
+        // comme dans le contrôleur, à la place du premier d'entre eux.
+        let first = self.fixtures.iter().position(|f| order.contains(&f.id)).unwrap_or(0);
+        let before = self.fixtures[..first].len();
+        let mut taken: Vec<Fixture> = Vec::with_capacity(order.len());
+        for fid in &order {
+            if let Some(k) = self.fixtures.iter().position(|f| f.id == *fid) {
+                taken.push(self.fixtures.remove(k));
+            }
+        }
+        let at_rank = before.min(self.fixtures.len());
+        self.fixtures.splice(at_rank..at_rank, taken);
+        // Un rangement par nom déferait cet ordre au premier renommage.
+        if self.auto_sort {
+            let mut sorted = self.clone();
+            if sorted.sort_fixtures_by_name() && sorted.layout(ci).fixtures.iter().map(|x| sorted.fixtures[x.0].id).ne(self.layout(ci).fixtures.iter().map(|x| self.fixtures[x.0].id)) {
+                self.auto_sort = false;
+                res.sort_off = true;
+            }
+        }
+        res
+    }
+
+    /// Écarts entre notre répartition des LEDs du contrôleur `ci` et celle lue sur lui : tant
+    /// qu'il y en a, les couleurs n'arrivent pas aux bonnes LEDs. Vide : tout concorde.
+    pub fn wled_gaps(&self, ci: usize, info: &WledInfo) -> Vec<String> {
+        let Some(c) = self.controllers.get(ci) else { return Vec::new() };
+        if info.buses.is_empty() {
+            return Vec::new();
+        }
+        let ours = self.layout(ci).outputs;
+        let mut out = Vec::new();
+        for (o, start, len) in &ours {
+            let pin = c.pins.get(*o).copied().flatten();
+            match info.buses.iter().find(|b| pin.is_some() && b.pin == pin).or_else(|| info.buses.iter().find(|b| pin.is_none() && b.start == *start)) {
+                Some(b) if b.start == *start && b.len == *len => {}
+                Some(b) => out.push(format!("S{} : LEDs {}–{} ici, {}–{} dans le contrôleur", o + 1, start, start + len - 1, b.start, b.start + b.len - 1)),
+                None => out.push(format!("S{} ({} LEDs) n'est pas configurée dans le contrôleur", o + 1, len)),
+            }
+        }
+        for b in &info.buses {
+            let used = ours.iter().any(|(o, _, _)| match (b.pin, c.pins.get(*o).copied().flatten()) {
+                (Some(p), Some(q)) => p == q,
+                _ => false,
+            }) || ours.iter().any(|(_, start, _)| *start == b.start);
+            if !used {
+                out.push(format!("le contrôleur a une sortie de {} LEDs{} qui n'est pas utilisée ici", b.len, b.pin.map_or(String::new(), |p| format!(" (pin {p})"))));
+            }
+        }
+        out
+    }
 }
 
 // ---------------------------------------------------------------- recherche sur le réseau
@@ -4729,6 +5518,40 @@ pub fn scan_wled(hosts: Vec<Ipv4Addr>, port: u16, scan: &Arc<Mutex<Scan>>) {
     scan.lock().unwrap().running = false;
 }
 
+/// Sorties à écrire dans WLED pour la répartition `layout`, à partir de celles qu'il a déjà
+/// (`current`, le tableau `hw.led.ins` de sa configuration). Une sortie qui existe déjà sur la
+/// même pin garde tous ses réglages (type de LED, sens, LEDs sautées, pin d'horloge, courant…) :
+/// seules sa place, sa longueur et l'ordre des couleurs changent. Une sortie nouvelle reprend
+/// ceux de la première. Les pins sont connues (vérifié par `push_config`).
+fn wled_outputs(current: &Value, ctrl: &Controller, layout: &ControllerLayout) -> Vec<Value> {
+    let known = current.as_array().cloned().unwrap_or_default();
+    let fresh = known.first().filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({"type": 22, "skip": 0, "ref": false}));
+    layout
+        .outputs
+        .iter()
+        .filter_map(|&(o, start, len)| {
+            let pin = ctrl.pins.get(o).copied().flatten()?;
+            let mut e = match known.iter().find(|b| b["pin"][0].as_u64() == Some(u64::from(pin))) {
+                Some(b) => b.clone(),
+                None => {
+                    let mut e = fresh.clone();
+                    e["pin"] = json!([pin]);
+                    e["rev"] = json!(false);
+                    e
+                }
+            };
+            e["start"] = json!(start);
+            e["len"] = json!(len);
+            // Les quatre bits du haut (échange du canal blanc) sont gardés.
+            e["order"] = json!(e["order"].as_u64().unwrap_or(0) & !15 | ctrl.order as u64);
+            if e.get("type").is_none() {
+                e["type"] = json!(22);
+            }
+            Some(e)
+        })
+        .collect()
+}
+
 /// Écrit les sorties dans WLED, redémarre le contrôleur, puis crée un segment par élément.
 /// `progress` reçoit l'étape en cours.
 pub fn push_config(
@@ -4749,24 +5572,7 @@ pub fn push_config(
     }
     progress("Lecture de la configuration actuelle…".into());
     let cur = http_json(host, "/json/cfg", None, t)?;
-    let template = cur["hw"]["led"]["ins"][0].clone();
-    let template = if template.is_object() { template } else { json!({"type": 22, "skip": 0, "ref": false}) };
-    let ins: Vec<Value> = layout
-        .outputs
-        .iter()
-        .map(|&(o, start, len)| {
-            let mut e = template.clone();
-            e["start"] = json!(start);
-            e["len"] = json!(len);
-            e["pin"] = json!([ctrl.pins[o].unwrap()]);
-            e["order"] = json!(ctrl.order);
-            e["rev"] = json!(false);
-            if e.get("type").is_none() {
-                e["type"] = json!(22);
-            }
-            e
-        })
-        .collect();
+    let ins = wled_outputs(&cur["hw"]["led"]["ins"], ctrl, layout);
     progress("Envoi des sorties LED…".into());
     http_json(host, "/json/cfg", Some(&json!({"hw": {"led": {"total": layout.total, "ins": ins}}})), t)?;
     progress("Redémarrage du contrôleur…".into());
@@ -4847,7 +5653,7 @@ mod tests {
                     for g in 0..4 {
                         for i in 0..30u32 {
                             let u = i as f32 / 29.0;
-                            let c = scenario_color(&sc.tune, kind, palette, g, 4, u, (g as u32) << 16 | i, secs * 2.0, secs, &Music { level: 0.5, ..Music::default() }, (g as u32, 0.0, 30));
+                            let c = scenario_color(&sc.tune, kind, palette, g, 4, u, (g as u32) << 16 | i, secs * 2.0, secs, &Music { level: 0.5, ..Music::default() }, (g as u32, 0.0, 30), [g as f32 / 3.0, u, 1.0 / 3.0]);
                             assert!(c.iter().all(|v| v.is_finite() && (-0.01..=255.01).contains(v)), "{} / {} : {c:?}", kind.name(), palette.name());
                             lit |= c.iter().any(|&v| v > 20.0);
                         }
@@ -4954,7 +5760,9 @@ mod tests {
         assert!((0..41).all(|i| wave[i] == back[40 - i]) && wave != back);
         s.scenario.tune.reverse = false;
         s.scenario.tune.mirror.strip = true;
-        for kind in ScenarioKind::ALL {
+        // (Les effets tunnel suivent la place des LEDs dans la salle, pas le sens des bandeaux :
+        // ils ont leurs propres miroirs.)
+        for kind in ScenarioKind::ALL.into_iter().filter(|k| !k.tunnel()) {
             let c = play(&s, kind);
             assert!((0..20).all(|i| c[i] == c[40 - i]), "{kind:?}");
         }
@@ -4979,11 +5787,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!((old.scenario.kind, old.scenario.tune.speed, old.scenario.tune.comets), (ScenarioKind::Stars, 2.0, 7));
+        // Rien de ce qui est venu depuis n'est dans ce vieux fichier : valeurs par défaut.
+        assert!(!old.scenario.show.on && old.scenario.chain_bars == 0 && old.fixtures[0].gap == 0);
         let mut s = old.clone();
         s.scenario.tune.mirror.strip = true;
         s.groups[0].effect.as_mut().unwrap().tune.size = 2.0;
+        // Scénario musical retouché, hasard calé sur les mesures, sorties réservées, LEDs noires.
+        s.scenario.show = crate::show::Preset::Tunnel.show();
+        s.scenario.show.drop.kinds.push(ScenarioKind::Strobe);
+        s.scenario.show.calm.palette = Palette::Ice;
+        s.scenario.show.sensitivity = 1.5;
+        s.scenario.chain_bars = 8;
+        s.fixtures[0].gap = 3;
+        s.controllers.push(Controller { lens: vec![30, 0, 29], ..Controller::new(1, "ESP", 0) });
         let back: LedSetup = ron::from_str(&ron::to_string(&s).unwrap()).unwrap();
         assert_eq!(back, s);
+        // Valeurs hors bornes dans un fichier : ramenées dans leurs bornes à la lecture.
+        let wild: LedSetup = ron::from_str("(scenario:(chain_bars:9999,show:(on:true,bars:0,flash:7.0,calm:(speed:0.3,brightness:-1.0))))").unwrap();
+        let sh = &wild.scenario.show;
+        assert_eq!((wild.scenario.chain_bars, sh.bars, sh.flash, sh.calm.speed, sh.calm.brightness), (64, 1, 1.0, 0.5, 0.0));
     }
 
     #[test]
@@ -5017,6 +5839,8 @@ mod tests {
                         r#"{"router":true}"#.to_owned()
                     } else if req.contains("/json/info") {
                         r#"{"ver":"0.15.0","name":"Gledopto salon","brand":"WLED","product":"FOSS","arch":"esp32","leds":{"count":120}}"#.to_owned()
+                    } else if req.contains("/json/state") {
+                        r#"{"on":true,"seg":[{"id":0,"start":0,"stop":60,"n":"Bar"},{"id":1,"start":60,"stop":120,"rev":true}]}"#.to_owned()
                     } else {
                         r#"{"hw":{"led":{"ins":[{"pin":[16],"len":120,"order":0}]}}}"#.to_owned()
                     };
@@ -5037,7 +5861,10 @@ mod tests {
         assert!(!s.running && s.done == 2);
         assert_eq!(s.found.len(), 1);
         let (ip, info) = &s.found[0];
-        assert_eq!((ip.to_string().as_str(), info.name.as_str(), info.leds, info.outputs.clone()), ("127.0.0.1", "Gledopto salon", 120, vec![(Some(16), 120)]));
+        assert_eq!((ip.to_string().as_str(), info.name.as_str(), info.leds), ("127.0.0.1", "Gledopto salon", 120));
+        assert_eq!(info.buses.iter().map(|b| (b.pin, b.len)).collect::<Vec<_>>(), vec![(Some(16), 120)]);
+        // Les segments sont lus avec le reste (là où la lecture s'arrêtait aux pins).
+        assert_eq!(info.segments.iter().map(|g| (g.name.as_str(), g.start, g.stop, g.rev)).collect::<Vec<_>>(), vec![("Bar", 0, 60, false), ("", 60, 120, true)]);
         assert_eq!(subnet_hosts(Ipv4Addr::new(192, 168, 1, 20)).len(), 253);
     }
 
@@ -5055,14 +5882,14 @@ mod tests {
         assert!(m.flow > 0.3 && m.flow < 0.5);
         // Énergie : des graves forts allument le bandeau en rouge, le silence l'éteint.
         let tune = Tune::default();
-        let at = |m: &Music, kind, u| scenario_color(&tune, kind, Palette::Auto, 0, 3, u, 5, 0.3, 0.3, m, (0, 0.0, 30));
+        let at = |m: &Music, kind, u| scenario_color(&tune, kind, Palette::Auto, 0, 3, u, 5, 0.3, 0.3, m, (0, 0.0, 30), [0.0, u, 0.5]);
         let loud = Music { level: 0.9, bands: [0.9, 0.05, 0.02], hist: [[0.9, 0.05, 0.02]; HIST], ..Music::default() };
         let quiet = Music { bands: [0.0, 0.01, 0.0], hist: [[0.0, 0.01, 0.0]; HIST], ..Music::default() };
         let c = at(&loud, ScenarioKind::FxEnergy, 0.5);
         assert!(c[0] > 200.0 && c[2] < 30.0, "{c:?}");
         assert!(at(&quiet, ScenarioKind::FxEnergy, 0.5).iter().all(|v| *v < 5.0));
         // Égaliseur : la colonne des graves (premier groupe) monte, celle des aigus reste basse.
-        let col = |g| scenario_color(&tune, ScenarioKind::FxEqualizer, Palette::Auto, g, 3, 0.5, 5, 0.3, 0.3, &loud, (0, 0.0, 30));
+        let col = |g| scenario_color(&tune, ScenarioKind::FxEqualizer, Palette::Auto, g, 3, 0.5, 5, 0.3, 0.3, &loud, (0, 0.0, 30), [0.0, 0.5, 0.5]);
         assert!(col(0).iter().any(|v| *v > 100.0) && col(2).iter().all(|v| *v < 5.0));
     }
 
@@ -5366,5 +6193,351 @@ mod tests {
     #[test]
     fn dechunks() {
         assert_eq!(dechunk(b"3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"), b"abcde");
+    }
+
+    /// Un Gledopto tel que WLED le décrit : trois sorties (pins 16, 12 et 4) de 30, 29 et 29 LEDs.
+    fn gledopto(segments: Value) -> WledInfo {
+        let info = json!({"ver": "0.15.0", "name": "Gledopto", "arch": "esp32", "brand": "WLED", "leds": {"count": 88}});
+        let cfg = json!({"hw": {"led": {"total": 88, "ins": [
+            {"start": 0, "len": 30, "pin": [16], "order": 0, "rev": false, "skip": 0, "type": 22},
+            {"start": 30, "len": 29, "pin": [12], "order": 0, "rev": true, "skip": 0, "type": 22},
+            {"start": 59, "len": 29, "pin": [4], "order": 0, "rev": false, "skip": 0, "type": 30}
+        ]}}, "if": {"live": {"en": true, "mso": false, "offset": 0}}});
+        WledInfo::parse(&info, &cfg, &json!({"seg": segments}))
+    }
+
+    #[test]
+    fn wled_segments_become_fixtures() {
+        // Réglage d'origine de WLED : un seul segment sur tout le ruban, à cheval sur les trois sorties.
+        let info = gledopto(json!([{"id": 0, "start": 0, "stop": 88, "len": 88, "on": true, "rev": false}]));
+        assert_eq!(info.buses.iter().map(|b| (b.pin, b.start, b.len)).collect::<Vec<_>>(), vec![(Some(16), 0, 30), (Some(12), 30, 29), (Some(4), 59, 29)]);
+        assert_eq!(info.order, Some(0));
+        let items = info.items();
+        assert_eq!(items.iter().map(|i| (i.name.as_str(), i.bus, i.gap, i.len)).collect::<Vec<_>>(), vec![("Segment 0 · S1", 0, 0, 30), ("Segment 0 · S2", 1, 0, 29), ("Segment 0 · S3", 2, 0, 29)]);
+        // Segments nommés, un trou de 5 LEDs, un segment à l'envers, un qui en recouvre un autre.
+        let info = gledopto(json!([
+            {"id": 0, "start": 0, "stop": 20, "n": "Bar", "rev": false},
+            {"id": 1, "start": 25, "stop": 30, "n": "Niche", "rev": true},
+            {"id": 2, "start": 30, "stop": 59},
+            {"id": 3, "start": 40, "stop": 50, "n": "Doublon"},
+            {"id": 4, "start": 59, "stop": 80, "n": "Arche"},
+            {"id": 5, "stop": 0}
+        ]));
+        let items = info.items();
+        assert_eq!(
+            items.iter().map(|i| (i.name.as_str(), i.named, i.bus, i.gap, i.len, i.reverse)).collect::<Vec<_>>(),
+            vec![("Bar", true, 0, 0, 20, false), ("Niche", true, 0, 5, 5, true), ("Segment 2", false, 1, 0, 29, false), ("Arche", true, 2, 0, 21, false)]
+        );
+        // Dans une scène vide : quatre colonnes, aux bonnes adresses, la fin de S3 réservée.
+        let mut s = LedSetup::default();
+        let res = s.import_wled(1, &info, [0.0, 0.0, 2.0]);
+        assert_eq!((res.created.len(), res.updated, res.unplugged), (4, 0, 0));
+        assert_eq!(s.controllers[0].pins, vec![Some(16), Some(12), Some(4)]);
+        assert_eq!(s.controllers[0].lens, vec![30, 29, 29]);
+        let l = s.layout(0);
+        assert_eq!(l.fixtures.iter().map(|&(fi, start, n)| (s.fixtures[fi].name.as_str(), start, n)).collect::<Vec<_>>(), vec![("Bar", 0, 20), ("Niche", 25, 5), ("Segment 2", 30, 29), ("Arche", 59, 21)]);
+        assert_eq!(l.outputs, vec![(0, 0, 30), (1, 30, 29), (2, 59, 29)]);
+        assert!(s.fixtures[1].reverse && s.fixtures[1].gap == 5);
+        assert!(s.wled_gaps(0, &info).is_empty(), "{:?}", s.wled_gaps(0, &info));
+        // Relu après un changement dans WLED : les éléments sont mis à jour, pas recréés, et gardent leur place.
+        s.fixtures[0].pos = [3.0, 0.0, 5.0];
+        s.fixtures[0].kind = FixtureKind::Arch;
+        let info2 = gledopto(json!([{"id": 0, "start": 0, "stop": 24, "n": "Bar"}, {"id": 2, "start": 30, "stop": 59}, {"id": 4, "start": 59, "stop": 88, "n": "Arche"}]));
+        let res = s.import_wled(1, &info2, [0.0; 3]);
+        assert_eq!((res.created.len(), res.updated, res.unplugged), (0, 3, 1));
+        let bar = s.fixtures.iter().find(|f| f.name == "Bar").unwrap();
+        assert_eq!((bar.count, bar.pos, bar.kind), (24, [3.0, 0.0, 5.0], FixtureKind::Arch));
+        // « Niche » n'existe plus dans le contrôleur : débranchée, toujours dans la scène.
+        assert_eq!(s.fixtures.iter().find(|f| f.name == "Niche").unwrap().controller, 0);
+        assert!(s.wled_gaps(0, &info2).is_empty());
+        // Une LED de plus ici que dans le contrôleur : l'écart est signalé.
+        s.fixtures.iter_mut().find(|f| f.name == "Segment 2").unwrap().count = 31;
+        assert!(!s.wled_gaps(0, &info2).is_empty());
+    }
+
+    #[test]
+    fn wled_read_keeps_plugs_on_their_pins() {
+        let info = gledopto(json!([{"id": 0, "start": 0, "stop": 88}]));
+        // Gledopto Elite : six sorties au bornier, dont trois configurées. Les colonnes branchées
+        // sur les sorties 1, 4 et 5 (pins 16, 12 et 4) y restent ; avant, la lecture ne gardait
+        // que trois pins et les sorties 4 et 5 retombaient toutes deux sur la troisième.
+        let mut s = LedSetup::default();
+        s.controllers[0].set_wled(4);
+        for (k, (out, n)) in [(0, 30), (3, 29), (4, 29)].into_iter().enumerate() {
+            s.fixtures.push(Fixture { id: k as u32 + 1, name: format!("C{}", k + 1), output: out, count: n, ..Fixture::default() });
+        }
+        assert_eq!(s.apply_wled(1, &info), vec![0, 3, 4]);
+        assert_eq!(s.controllers[0].pins, MODELS[4].1.to_vec());
+        assert_eq!(s.controllers[0].lens, vec![30, 0, 0, 29, 29, 0]);
+        assert_eq!(s.controllers[0].model_name(), Some(MODELS[4].0));
+        assert_eq!(s.layout(0).outputs, vec![(0, 0, 30), (3, 30, 29), (4, 59, 29)]);
+        assert!(s.wled_gaps(0, &info).is_empty(), "{:?}", s.wled_gaps(0, &info));
+        // L'import met à jour ces trois colonnes au lieu d'en créer d'autres.
+        let res = s.import_wled(1, &info, [0.0; 3]);
+        assert_eq!((res.created.len(), res.updated, res.unplugged), (0, 3, 0));
+        assert_eq!(s.fixtures.iter().map(|f| (f.name.as_str(), f.output)).collect::<Vec<_>>(), vec![("C1", 0), ("C2", 3), ("C3", 4)]);
+        // Mauvais modèle au départ (ESP32 à 8 sorties) : la liste devient celle du contrôleur,
+        // les colonnes des sorties 1, 2 et 3 restent première, deuxième et troisième.
+        let mut s = LedSetup::default();
+        for k in 0..3 {
+            s.fixtures.push(Fixture { id: k as u32 + 1, output: k, ..Fixture::default() });
+        }
+        s.apply_wled(1, &info);
+        assert_eq!(s.controllers[0].pins, vec![Some(16), Some(12), Some(4)]);
+        assert_eq!(s.fixtures.iter().map(|f| f.output).collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert_eq!(s.controllers[0].model_name(), None);
+        // 30 LEDs branchées sur S2 pour 29 configurées : la sortie suivante est décalée, c'est dit.
+        assert_eq!(s.layout(0).outputs, vec![(0, 0, 30), (1, 30, 30), (2, 60, 30)]);
+        assert_eq!(s.wled_gaps(0, &info).len(), 2);
+    }
+
+    #[test]
+    fn wled_push_keeps_each_output_settings() {
+        // La sortie de la pin 12 est inversée, celle de la pin 4 est en RGBW : elles le restent.
+        let cur = json!([
+            {"start": 0, "len": 30, "pin": [16], "order": 0, "rev": false, "skip": 0, "type": 22},
+            {"start": 30, "len": 29, "pin": [12], "order": 0, "rev": true, "skip": 1, "type": 22},
+            {"start": 59, "len": 29, "pin": [4], "order": 16, "rev": false, "skip": 0, "type": 30}
+        ]);
+        let mut s = LedSetup::default();
+        s.controllers[0].pins = vec![Some(16), Some(12), Some(4), Some(2)];
+        s.controllers[0].order = 1;
+        for (k, out) in [0usize, 1, 2, 3].into_iter().enumerate() {
+            s.fixtures.push(Fixture { id: k as u32 + 1, output: out, count: 10, ..Fixture::default() });
+        }
+        let ins = wled_outputs(&cur, &s.controllers[0], &s.layout(0));
+        assert_eq!(ins.len(), 4);
+        assert_eq!((ins[1]["start"].as_u64(), ins[1]["len"].as_u64(), ins[1]["rev"].as_bool(), ins[1]["skip"].as_u64()), (Some(10), Some(10), Some(true), Some(1)));
+        // Ordre des couleurs changé (RGB), échange du blanc gardé (16) ; type RGBW gardé.
+        assert_eq!((ins[2]["order"].as_u64(), ins[2]["type"].as_u64()), (Some(17), Some(30)));
+        // Sortie nouvelle : réglages de la première, à l'endroit.
+        assert_eq!((ins[3]["pin"][0].as_u64(), ins[3]["type"].as_u64(), ins[3]["rev"].as_bool()), (Some(2), Some(22), Some(false)));
+    }
+
+    /// Tunnel de 8 arches et ses bandes au sol, à 60 LEDs par mètre : une grosse installation.
+    fn big_tunnel() -> LedSetup {
+        let mut s = LedSetup::default();
+        let t = Tunnel { arches: 8, ..Tunnel::default() };
+        for (k, (name, pts)) in t.paths().into_iter().enumerate() {
+            let mut f = Fixture::new(FixtureKind::Path, k as u32 + 1, name);
+            f.set_path(&pts, false);
+            f.count = ((f.path_length() * t.density).round() as u32).clamp(2, MAX_COUNT);
+            f.output = k % 8;
+            s.fixtures.push(f);
+        }
+        s.auto_groups(GroupOrder::FrontBack);
+        s.source = Source::Scenario;
+        s
+    }
+
+    #[test]
+    fn tunnel_coords_follow_the_arches() {
+        let s = big_tunnel();
+        let leds = s.leds();
+        let of = |name: &str| {
+            let fi = s.fixtures.iter().position(|f| f.name == name).unwrap_or_else(|| panic!("pas d'élément {name} : {:?}", s.fixtures.iter().map(|f| &f.name).collect::<Vec<_>>()));
+            leds.iter().filter(|l| l.fixture == fi).map(|l| l.tunnel).collect::<Vec<_>>()
+        };
+        // Les arches : chacune à une seule profondeur, de l'entrée (0) au fond (1), et son tour
+        // va du sol à gauche (0) au sol à droite (1) en passant par le sommet (0,5).
+        let arches: Vec<Vec<[f32; 2]>> = s.fixtures.iter().filter(|f| f.name.starts_with("Arche")).map(|f| of(&f.name)).collect();
+        assert_eq!(arches.len(), 8);
+        // (Les bandes au sol commencent un peu avant la première arche : elle n'est pas à 0.)
+        let (first, gap) = (arches[0][0][0], (1.0 - arches[0][0][0]) / 7.0);
+        assert!(first < 0.1 && gap > 0.1, "première arche à {first}, écart {gap}");
+        for (k, a) in arches.iter().enumerate() {
+            let want = first + k as f32 * gap;
+            assert!(a.iter().all(|t| (t[0] - want).abs() < 0.005), "arche {k} : profondeur {} au lieu de {want}", a[0][0]);
+            assert!(a[0][1] < 0.02 && a[a.len() - 1][1] > 0.98, "pieds de l'arche {k} : {} et {}", a[0][1], a[a.len() - 1][1]);
+            assert!((a[a.len() / 2][1] - 0.5).abs() < 0.03, "sommet de l'arche {k} : {}", a[a.len() / 2][1]);
+            assert!(a.windows(2).all(|w| w[1][1] >= w[0][1] - 1e-4), "le tour de l'arche {k} ne va pas d'un pied à l'autre");
+        }
+        assert!((tunnel_step(&leds) - gap).abs() < 0.005, "écart entre les arches : {}", tunnel_step(&leds));
+        // Les bandes au sol longent le tunnel, au pied des arches : à gauche (0) ou à droite (1).
+        let floor: Vec<usize> = (0..s.fixtures.len()).filter(|&i| !s.fixtures[i].name.starts_with("Arche")).collect();
+        assert!(!floor.is_empty());
+        for fi in floor {
+            let t: Vec<[f32; 2]> = leds.iter().filter(|l| l.fixture == fi).map(|l| l.tunnel).collect();
+            let (lo, hi) = t.iter().fold((f32::MAX, f32::MIN), |(lo, hi), t| (lo.min(t[0]), hi.max(t[0])));
+            assert!(hi - lo > 0.1, "{} ne longe pas le tunnel ({lo}–{hi})", s.fixtures[fi].name);
+            assert!(t.iter().all(|t| t[1] < 0.02) || t.iter().all(|t| t[1] > 0.98), "{} n'est pas au pied des arches", s.fixtures[fi].name);
+        }
+        // Tunnel tourné d'un quart de tour dans la salle : même repère, à un sens près.
+        let mut turned = s.leds();
+        for l in &mut turned {
+            l.pos = [l.pos[2], l.pos[1], -l.pos[0]];
+        }
+        tunnel_coords(&mut turned);
+        for (a, b) in leds.iter().zip(&turned) {
+            let same = (a.tunnel[0] - b.tunnel[0]).abs() < 0.01 && (a.tunnel[1] - b.tunnel[1]).abs() < 0.01;
+            let flipped = (a.tunnel[0] - (1.0 - b.tunnel[0])).abs() < 0.01 && (a.tunnel[1] - (1.0 - b.tunnel[1])).abs() < 0.01;
+            assert!(same || flipped, "tourné : {:?} devient {:?}", a.tunnel, b.tunnel);
+        }
+        // Trois colonnes côte à côte : la rangée fait la profondeur, la hauteur le tour.
+        let mut cols = LedSetup::default();
+        for id in 1..=3u32 {
+            let mut f = Fixture::new(FixtureKind::Column, id, format!("C{id}"));
+            f.pos[0] = id as f32;
+            cols.fixtures.push(f);
+        }
+        let leds = cols.leds();
+        for (fi, want) in [(0usize, 0.0f32), (1, 0.5), (2, 1.0)] {
+            let t: Vec<[f32; 2]> = leds.iter().filter(|l| l.fixture == fi).map(|l| l.tunnel).collect();
+            assert!(t.iter().all(|t| (t[0] - want).abs() < 0.01), "colonne {fi} : profondeur {}", t[0][0]);
+            let (lo, hi) = t.iter().fold((f32::MAX, f32::MIN), |(lo, hi), t| (lo.min(t[1]), hi.max(t[1])));
+            assert!(lo < 0.02 && (hi - 0.5).abs() < 0.02, "colonne {fi} : tour {lo}–{hi}");
+        }
+        assert!((tunnel_step(&leds) - 0.5).abs() < 0.01);
+    }
+
+    /// Les effets tunnel avancent vraiment de l'entrée vers le fond, et remontent en sens inversé.
+    #[test]
+    fn tunnel_effects_travel_down_the_tunnel() {
+        let mut s = big_tunnel();
+        let leds = s.leds();
+        let video = VideoIn::default();
+        // Profondeur moyenne de la lumière, à un instant du temps musical.
+        let centre = |s: &LedSetup, beat: f32| {
+            let c = colors(s, &leds, &video, beat * 0.5, 1.0, None, Music { beat, level: 0.5, ..Music::default() });
+            let (mut sum, mut w) = (0.0f32, 0.0f32);
+            for (l, c) in leds.iter().zip(&c) {
+                let b = c.iter().map(|&v| v as f32).sum::<f32>();
+                sum += b * l.tunnel[0];
+                w += b;
+            }
+            assert!(w > 0.0, "{} n'allume rien au temps {beat}", s.scenario.kind.name());
+            sum / w
+        };
+        for kind in [ScenarioKind::TnShock, ScenarioKind::TnVolley] {
+            s.scenario.kind = kind;
+            s.scenario.tune.reverse = false;
+            let (a, b) = (centre(&s, 8.1), centre(&s, 8.6));
+            assert!(b > a + 0.15, "{} : {a} puis {b}", kind.name());
+            s.scenario.tune.reverse = true;
+            let (a, b) = (centre(&s, 8.1), centre(&s, 8.6));
+            assert!(b < a - 0.15, "{} en sens inversé : {a} puis {b}", kind.name());
+        }
+        // Miroir entrée ↔ fond : les deux moitiés du tunnel se répondent.
+        s.scenario.kind = ScenarioKind::TnScan;
+        s.scenario.tune.reverse = false;
+        s.scenario.tune.mirror.groups = true;
+        let strip: Vec<usize> = {
+            let fi = s.fixtures.iter().position(|f| f.name == "Sol gauche").unwrap();
+            (0..leds.len()).filter(|&i| leds[i].fixture == fi).collect()
+        };
+        for beat in [8.3f32, 9.7, 11.2] {
+            let c = colors(&s, &leds, &video, beat * 0.5, 1.0, None, Music { beat, level: 0.5, ..Music::default() });
+            assert!(strip.iter().any(|&i| c[i] != [0; 3]), "miroir : bande éteinte au temps {beat}");
+            for (&a, &b) in strip.iter().zip(strip.iter().rev()) {
+                let near = (0..3).all(|k| (c[a][k] as i32 - c[b][k] as i32).abs() <= 6);
+                assert!(near, "miroir au temps {beat} : {:?} face à {:?}", c[a], c[b]);
+            }
+        }
+        // Chaque effet tunnel est rangé comme tel, avec ses réglages de tunnel.
+        for kind in ScenarioKind::ALL {
+            assert_eq!(kind.tunnel(), Source::Scenario.knobs(kind).tunnel, "{}", kind.name());
+        }
+        assert_eq!(ScenarioKind::ALL.iter().filter(|k| k.tunnel()).count(), 12);
+    }
+
+    /// Images des effets tunnel, pour les regarder sans écran : un fichier par effet dans le
+    /// dossier `OZ_DUMP_DIR`. En largeur : les 8 arches dépliées l'une à côté de l'autre (du
+    /// pied gauche au pied droit), puis les bandes au sol (de l'entrée au fond) ; en hauteur :
+    /// 8 temps, du haut vers le bas.
+    /// `OZ_DUMP_DIR=/dossier cargo test --release dump_tunnel_effects -- --ignored`.
+    #[test]
+    #[ignore]
+    fn dump_tunnel_effects() {
+        let Some(dir) = std::env::var_os("OZ_DUMP_DIR") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let mut s = big_tunnel();
+        let leds = s.leds();
+        let video = VideoIn::default();
+        // Colonne de chaque LED dans l'image.
+        const CELL: u32 = 64;
+        let mut blocks: Vec<(usize, f32, bool)> = Vec::new();
+        for fi in 0..s.fixtures.len() {
+            let t: Vec<[f32; 2]> = leds.iter().filter(|l| l.fixture == fi).map(|l| l.tunnel).collect();
+            let depth = t.iter().map(|t| t[0]).sum::<f32>() / t.len() as f32;
+            let arch = t.iter().all(|t| (t[0] - depth).abs() < 0.02);
+            blocks.push((fi, if arch { depth } else { 2.0 + t[0][1] }, arch));
+        }
+        blocks.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let column: Vec<u32> = leds
+            .iter()
+            .map(|l| {
+                let rank = blocks.iter().position(|b| b.0 == l.fixture).unwrap();
+                let along = if blocks[rank].2 { l.tunnel[1] } else { l.tunnel[0] };
+                rank as u32 * CELL + (along * (CELL - 5) as f32) as u32
+            })
+            .collect();
+        const ROWS: u32 = 192;
+        let kinds: Vec<ScenarioKind> = ScenarioKind::ALL.into_iter().filter(|k| k.tunnel()).collect();
+        for kind in kinds {
+            s.scenario.kind = kind;
+            let mut track = MusicTrack::default();
+            let mut img = image::RgbImage::new(blocks.len() as u32 * CELL, ROWS * 2);
+            for row in 0..ROWS {
+                let beat = row as f32 / 24.0;
+                let hit = (-beat.fract() * 5.0).exp();
+                let m = track.step(beat as f64 * 0.5, Music { beat, level: 0.3 + 0.6 * hit, env: hit, kick: hit, bands: [hit, 0.35 * (-(beat + 0.5).fract() * 5.0).exp(), 0.3 * (-(beat * 2.0).fract() * 6.0).exp()], ..Music::default() });
+                let c = colors(&s, &leds, &video, beat * 0.5, 1.0, None, m);
+                for (x, c) in column.iter().zip(&c) {
+                    for dy in 0..2 {
+                        let p = img.get_pixel_mut(*x, row * 2 + dy);
+                        p.0 = [p.0[0].max(c[0]), p.0[1].max(c[1]), p.0[2].max(c[2])];
+                    }
+                }
+            }
+            img.save(dir.join(format!("{kind:?}.png"))).unwrap();
+        }
+    }
+
+    /// Écrit une session d'essai (le gros tunnel, en scénario) dans le fichier `OZ_DUMP_SESSION` :
+    /// `OZ_DUMP_SESSION=/chemin/session.ron cargo test dump_tunnel_session -- --ignored`, puis
+    /// `OZ_SESSION=/chemin/session.ron OZ_LEDS_TAB=4 OZ_LEDS_COST=1 ozmapping`.
+    #[test]
+    #[ignore]
+    fn dump_tunnel_session() {
+        let Some(path) = std::env::var_os("OZ_DUMP_SESSION") else { return };
+        let inner = format!("(project:Some((layers:[(name:\"T\",generator:(pattern:Synthwave))],leds:{})))", ron::to_string(&big_tunnel()).unwrap());
+        std::fs::write(path, format!("{{\"app\": {}}}", ron::to_string(&inner).unwrap())).unwrap();
+    }
+
+    /// Mesure du calcul des couleurs (à lancer à la main) :
+    /// `cargo test --release bench_colors -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_colors() {
+        let mut s = big_tunnel();
+        let leds = s.leds();
+        let video = VideoIn::default();
+        let mut track = MusicTrack::default();
+        let mut rows: Vec<(f64, &str)> = Vec::new();
+        const FRAMES: usize = 120;
+        for kind in ScenarioKind::ALL {
+            s.scenario.kind = kind;
+            let start = Instant::now();
+            let mut sum = 0u64;
+            for k in 0..FRAMES {
+                let now = k as f64 / 60.0;
+                let m = track.step(now, Music { beat: now as f32 * 2.0, level: 0.6, env: 0.5, kick: 0.5, bands: [0.6, 0.4, 0.3], ..Music::default() });
+                let c = colors(&s, &leds, &video, now as f32, 1.0, None, m);
+                sum += u64::from(c[k % c.len()][0]);
+            }
+            std::hint::black_box(sum);
+            rows.push((start.elapsed().as_secs_f64() * 1e6 / FRAMES as f64, kind.name()));
+        }
+        rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mean = rows.iter().map(|r| r.0).sum::<f64>() / rows.len() as f64;
+        println!("{} LEDs · moyenne {mean:.0} µs par image · médiane {:.0} µs", leds.len(), rows[rows.len() / 2].0);
+        for (us, name) in rows.iter().take(12) {
+            println!("  {us:>7.0} µs  {name}");
+        }
+        let start = Instant::now();
+        for _ in 0..200 {
+            std::hint::black_box(s.leds());
+        }
+        println!("positions des LEDs (leds()) : {:.0} µs", start.elapsed().as_secs_f64() * 1e6 / 200.0);
     }
 }

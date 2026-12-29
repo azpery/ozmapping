@@ -11,6 +11,8 @@ pub struct Screen {
     pub pos: [f32; 2],
     pub size: [f32; 2],
     pub primary: bool,
+    /// Images par seconde affichées (0 : inconnu).
+    pub hz: f32,
 }
 
 /// Liste des écrans, l'écran principal en premier.
@@ -37,6 +39,7 @@ pub fn list() -> Vec<Screen> {
                 pos: [d.x as f32, d.y as f32],
                 size: [d.width as f32, d.height as f32],
                 primary: d.is_primary,
+                hz: d.frequency,
             }
         })
         .collect()

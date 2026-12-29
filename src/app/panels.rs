@@ -621,10 +621,12 @@ impl OzApp {
         // Idem pour l'onglet LEDs > LEDs : page fixe, la liste et les réglages défilent chacun seul.
         let own_scroll = (self.right_tab == RightTab::Visuals && self.sub_tab[RightTab::Visuals as usize] == 8)
             || (self.right_tab == RightTab::Leds && self.sub_tab[RightTab::Leds as usize] == 1);
-        egui::ScrollArea::new([true, !own_scroll])
-            .id_salt("right")
-            .auto_shrink([false, false])
-            .show(ui, |ui| match self.right_tab {
+        let mut area = egui::ScrollArea::new([true, !own_scroll]).id_salt("right").auto_shrink([false, false]);
+        // OZ_RIGHT_SCROLL=pixels : panneau tenu à cette hauteur de défilement (essais de l'interface).
+        if let Some(y) = self.test_scroll {
+            area = area.vertical_scroll_offset(y);
+        }
+        area.show(ui, |ui| match self.right_tab {
                 RightTab::Effects => self.effects_ui(ui),
                 RightTab::Visuals => self.generator_ui(ui),
                 RightTab::Photo => self.photo_ui(ui),

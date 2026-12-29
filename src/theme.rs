@@ -32,6 +32,16 @@ pub fn apply(ctx: &egui::Context) {
     for family in [FontFamily::Proportional, FontFamily::Monospace] {
         fonts.families.entry(family).or_default().push("phosphor".into());
     }
+    // Flèches (→ ← ↔ ↑ ↓) : les polices d'egui ne les ont pas, et nos libellés s'en servent
+    // (« Balayage bas → haut », « Gauche ↔ droite ») : sans elles, un carré vide. La police de
+    // symboles du système les fournit, en tout dernier recours : rien d'autre ne change.
+    const SYMBOLS: [&str; 3] = ["/System/Library/Fonts/Apple Symbols.ttf", "C:\\Windows\\Fonts\\seguisym.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"];
+    if let Some(bytes) = SYMBOLS.iter().find_map(|p| std::fs::read(p).ok()) {
+        fonts.font_data.insert("symbols".into(), Arc::new(FontData::from_owned(bytes)));
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            fonts.families.entry(family).or_default().push("symbols".into());
+        }
+    }
     ctx.set_fonts(fonts);
 
     // Toujours sombre, quel que soit le thème de Windows ou de macOS : sinon egui suit le

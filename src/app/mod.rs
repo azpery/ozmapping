@@ -297,6 +297,10 @@ pub struct OzApp {
     /// Résultat du dernier enregistrement (fichier écrit, ou erreur), rempli en arrière-plan.
     rec_result: Arc<Mutex<Option<Result<PathBuf, String>>>>,
 
+    /// Début de l'image précédente, et images de suite arrivées bien plus vite que l'écran le
+    /// plus rapide : plus aucun écran ne cadence l'app (voir `logic`).
+    paced_at: std::time::Instant,
+    unpaced: u8,
     /// Annuler / rétablir.
     history: undo::History,
     preset_name: String,
@@ -326,6 +330,8 @@ pub struct OzApp {
     /// les visuels fournis.
     gen_favorites: Vec<Pattern>,
     gen_show_all: bool,
+    /// OZ_RIGHT_SCROLL=pixels : défilement imposé au panneau de droite (essais de l'interface).
+    test_scroll: Option<f32>,
     /// Réaction au rythme affichée dans l'onglet : 0 les temps, puis kick, médiums, aigus.
     react_slot: usize,
     /// Barres du spectre de l'égaliseur (retombée adoucie d'une image à l'autre).
@@ -420,6 +426,8 @@ impl OzApp {
             rec_fps: 30,
             rec_max_secs: 0.0,
             rec_result: Arc::new(Mutex::new(None)),
+            paced_at: std::time::Instant::now(),
+            unpaced: 0,
             history: undo::History::default(),
             preset_name: String::new(),
             mask_preset_name: String::new(),
@@ -440,6 +448,7 @@ impl OzApp {
             gen_costs: Vec::new(),
             gen_favorites: Vec::new(),
             gen_show_all: false,
+            test_scroll: std::env::var("OZ_RIGHT_SCROLL").ok().and_then(|v| v.parse().ok()),
             react_slot: 0,
             eq_bars: Vec::new(),
             settings_open: false,
@@ -565,14 +574,28 @@ impl eframe::App for OzApp {
     /// n'appellerait plus que cette fonction, et la lecture, les sorties, les LEDs et l'iPad
     /// s'arrêteraient. Le spectacle continue : on redemande l'interface complète à chaque image.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // D'ordinaire l'écran cadence les images (synchro verticale). Écran en veille ou fenêtres
+        // toutes cachées, plus rien ne retient l'app : elle calculait plusieurs centaines d'images
+        // par seconde, un cœur entier occupé pour rien pendant que les LEDs jouent. Vingt images
+        // de suite bien plus rapides que l'écran le plus rapide : on tient sa cadence à sa place.
+        let hz = self.screens.iter().map(|s| s.hz).fold(0.0f32, f32::max);
+        // Fréquence inconnue : on ne retient que les cadences folles.
+        let period = std::time::Duration::from_secs_f32(1.0 / if hz >= 30.0 { hz.min(240.0) } else { 240.0 });
+        let since = self.paced_at.elapsed();
+        self.unpaced = if since < period.mul_f32(0.6) { self.unpaced.saturating_add(1) } else { 0 };
+        if self.unpaced >= 20 && let Some(wait) = period.checked_sub(since) {
+            std::thread::sleep(wait);
+        }
+        self.paced_at = std::time::Instant::now();
         ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::RequestPaintWhileHidden);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.undo_begin(&ctx);
         self.tick(&ctx);
         self.midi_tick(&ctx);
+        self.leds_cost_frame(frame.info().cpu_usage);
         self.leds_tick(&ctx);
         self.laser_tick(&ctx);
         self.net_tick(&ctx);
