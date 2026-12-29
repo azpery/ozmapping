@@ -25,6 +25,10 @@ tungstenite = { version = "0.30.0", default-features = false, features = ["hands
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
 usvg = { version = "0.48.1", default-features = false }
 
+# Recherche des PixLite : sur macOS, la diffusion générale doit être attachée à une carte réseau.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
 [build-dependencies]
 winresource = "0.1.34"
 

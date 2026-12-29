@@ -159,10 +159,19 @@ pub(super) struct LedRuntime {
     confirm_import: Option<u32>,
     /// Recherche des WLED du réseau local (onglet Contrôleurs).
     scan: Arc<Mutex<leds::Scan>>,
+    /// Recherche des PixLite et test de leur adresse (onglet Contrôleurs).
+    pix: Arc<Mutex<crate::lednet::Probe>>,
+    /// OZ_LEDS_PIX=1 : lance cette recherche au démarrage et écrit son rapport (essais).
+    test_pix: bool,
+    test_pix_report: bool,
     /// Historique du son pour les effets sonores (défilement, marche…).
     music: leds::MusicTrack,
     /// Lecteur des enchaînements calés sur la musique (scénario musical, hasard sur les mesures).
     show: crate::show::Player,
+    /// Lecteur de chaque groupe qui a son propre enchaînement ou son propre scénario musical.
+    group_shows: HashMap<u32, crate::show::Player>,
+    /// Couleurs montrées par le simulateur (même effet que `colors`, presque sans la luminosité générale).
+    shown: Vec<[u8; 3]>,
     /// Instant de la dernière lecture de l'image des sorties (voir `leds_capture`).
     capture_at: f64,
     /// OZ_LEDS_READ=1 : lit les contrôleurs WLED au lancement, comme le bouton « Lire » ;
@@ -199,6 +208,12 @@ struct LedCost {
     frames: u32,
     items: usize,
     at: f64,
+    /// Plus long écart entre deux images de l'app, et entre deux envois aux LEDs (secondes).
+    last_frame: f64,
+    worst_frame: f64,
+    last_send: f64,
+    worst_send: f64,
+    sends: u32,
 }
 
 impl Default for LedRuntime {
@@ -262,8 +277,13 @@ impl Default for LedRuntime {
             confirm_push: None,
             confirm_import: None,
             scan: Arc::new(Mutex::new(leds::Scan::default())),
+            pix: Arc::new(Mutex::new(crate::lednet::Probe::default())),
+            test_pix: std::env::var_os("OZ_LEDS_PIX").is_some(),
+            test_pix_report: false,
             music: leds::MusicTrack::default(),
             show: crate::show::Player::default(),
+            group_shows: HashMap::new(),
+            shown: Vec::new(),
             capture_at: f64::MIN,
             test_read: std::env::var("OZ_LEDS_READ").ok(),
             test_import: false,
@@ -439,6 +459,16 @@ impl OzApp {
                 self.led.confirm_import = Some(id);
             }
         }
+        if std::mem::take(&mut self.led.test_pix) {
+            self.probe_pixlites();
+            self.led.test_pix_report = true;
+        }
+        if self.led.test_pix_report
+            && let Some(report) = self.pixlite_report()
+        {
+            self.led.test_pix_report = false;
+            println!("{report}");
+        }
         if let Some(mode) = self.led.test_read.take() {
             self.led.test_import = mode == "import";
             for c in self.project.leds.controllers.iter().filter(|c| !c.is_pixlite() && !c.host.trim().is_empty()) {
@@ -500,9 +530,22 @@ impl OzApp {
             };
             let program = if self.project.leds.source == Source::Scenario { self.project.leds.scenario.program() } else { crate::show::Program::Off };
             let cue = self.led.show.step(program, heard);
+            // Groupes qui ont leur propre enchaînement ou scénario musical : chacun son lecteur,
+            // tous à l'écoute du même morceau.
+            let mut group_cues: Vec<(u32, crate::show::Cue)> = Vec::new();
+            for g in &self.project.leds.groups {
+                let program = g.effect.as_ref().map_or(crate::show::Program::Off, leds::GroupEffect::program);
+                if matches!(program, crate::show::Program::Off) {
+                    self.led.group_shows.remove(&g.id);
+                } else {
+                    group_cues.push((g.id, self.led.group_shows.entry(g.id).or_default().step(program, heard)));
+                }
+            }
+            self.led.group_shows.retain(|id, _| group_cues.iter().any(|(g, _)| g == id));
             let music = leds::Music {
-                // Temps du tempo tapé, ou de la grosse caisse du son écouté.
-                beat: self.rhythm.beat_pos as f32,
+                // Temps du tempo tapé, ou de la grosse caisse du son écouté : l'horloge du lecteur,
+                // qui les suit sans à-coup (un recalage brutal faisait hoqueter les effets).
+                beat: self.led.show.beats() as f32,
                 level: pulse.level,
                 env: pulse.env,
                 kick: pulse.bands[0].env,
@@ -512,15 +555,16 @@ impl OzApp {
             };
             let music = self.led.music.step(now, music);
             let started = std::time::Instant::now();
-            let colors = leds::colors(&self.project.leds, &self.led.leds, &video, now as f32, level, flash, music);
+            let rendered = leds::render(&self.project.leds, &self.led.leds, &video, now as f32, level, flash, music, &group_cues);
             if let Some(c) = &mut self.led.cost {
                 c.tick += started.elapsed().as_secs_f64();
             }
             if let Some((setup, held)) = &self.led.held {
                 video.main = setup.video_output.min(self.project.outputs.len().max(1) - 1);
-                held_colors = Some(leds::colors(setup, held, &video, now as f32, level, None, music));
+                held_colors = Some(leds::render(setup, held, &video, now as f32, level, None, music, &group_cues).sent);
             }
-            colors
+            self.led.shown = rendered.shown;
+            rendered.sent
         };
 
         // DMX : envoi à sa cadence, rafales terminées retirées.
@@ -543,10 +587,23 @@ impl OzApp {
         }
         ctx.request_repaint();
         let fps = if sending { self.project.leds.fps } else { self.led.held.as_ref().map_or(40, |h| h.0.fps) };
-        if now - self.led.last_send < 1.0 / f64::from(fps.max(1)) {
+        // Cadence tenue en moyenne : l'échéance suivante part de la précédente, pas de l'heure de
+        // cet envoi. (En repartant de « maintenant », une cadence voisine de celle de l'écran
+        // tombait tantôt juste avant, tantôt juste après l'image : un envoi sur deux sautait, au
+        // hasard, et le mouvement saccadait.) Deux millisecondes de marge pour la même raison.
+        let period = 1.0 / f64::from(fps.max(1));
+        let due = self.led.last_send + period;
+        if now + 0.002 < due {
             return;
         }
-        self.led.last_send = now;
+        self.led.last_send = if now - due > period { now } else { due };
+        if let Some(c) = &mut self.led.cost {
+            if c.sends > 0 {
+                c.worst_send = c.worst_send.max(now - c.last_send);
+            }
+            c.last_send = now;
+            c.sends += 1;
+        }
         let setup = &self.project.leds;
         // Contrôleurs qui reçoivent la scène en cours : tous en direct ; hors direct, seulement
         // celui de l'élément qui clignote (repérage).
@@ -674,6 +731,10 @@ impl OzApp {
         let now = self.clock();
         let (n, fps) = (self.led.leds.len(), self.fps);
         let Some(c) = &mut self.led.cost else { return };
+        if c.frames > 0 {
+            c.worst_frame = c.worst_frame.max(now - c.last_frame);
+        }
+        c.last_frame = now;
         c.frames += 1;
         c.cpu += f64::from(cpu.unwrap_or(0.0));
         if now - c.at < 1.0 {
@@ -681,13 +742,16 @@ impl OzApp {
         }
         let f = f64::from(c.frames.max(1));
         println!(
-            "LEDs : {n} · {fps:.0} i/s · image {:.2} ms · couleurs {:.3} ms · simulateur {:.2} ms · {} formes",
+            "LEDs : {n} · {fps:.0} i/s · image {:.2} ms · couleurs {:.3} ms · simulateur {:.2} ms · {} formes · pire écart entre images {:.1} ms · {} envois, pire écart {:.1} ms",
             c.cpu / f * 1e3,
             c.tick / f * 1e3,
             c.sim / f * 1e3,
-            c.items
+            c.items,
+            c.worst_frame * 1e3,
+            c.sends,
+            c.worst_send * 1e3
         );
-        *c = LedCost { at: now, ..LedCost::default() };
+        *c = LedCost { at: now, last_frame: c.last_frame, last_send: c.last_send, sends: u32::from(c.sends > 0), ..LedCost::default() };
     }
 
     fn led_sim_body(&mut self, ui: &mut egui::Ui, rect: Rect) {
@@ -843,7 +907,7 @@ impl OzApp {
         self.ilda_beams(&view, &mut items, &targets);
         for (i, l) in self.led.leds.iter().enumerate() {
             if let Some((p, z)) = view.project(l.pos) {
-                let c = self.led.colors.get(i).copied().unwrap_or_default();
+                let c = self.led.shown.get(i).copied().unwrap_or_default();
                 let r = (0.022 * view.focal / z).clamp(1.2, 7.0);
                 items.push((z, Item::Led { p, r, c, i, hidden: false }));
             }
@@ -1259,7 +1323,7 @@ impl OzApp {
         {
             let ctrl = l.controller.and_then(|c| self.project.leds.controllers.get(c));
             let addr = ctrl.map_or("non branchée".to_owned(), |c| format!("{} · adresse {}", c.name, l.address));
-            let c = self.led.colors.get(i).copied().unwrap_or_default();
+            let c = self.led.shown.get(i).copied().unwrap_or_default();
             let text = format!("{} · LED {}\n{addr}\nRVB {} {} {}", f.name, l.index + 1, c[0], c[1], c[2]);
             let galley = painter.layout_no_wrap(text, egui::FontId::proportional(11.5), TEXT);
             let pos = h + Vec2::new(14.0, 10.0);
@@ -4493,6 +4557,11 @@ impl OzApp {
         ui.add_space(6.0);
         theme::section(ui, ic::LIST, "Contrôleurs du projet");
         let jobs = self.led.jobs.lock().unwrap().clone();
+        let (pix_running, pix_found, pix_reach, pix_tested) = {
+            let p = self.led.pix.lock().unwrap();
+            (p.running, p.found.clone(), p.reach.clone(), p.tested.clone())
+        };
+        let mut retest = false;
         let mut remove = None;
         let n_ctrl = self.project.leds.controllers.len();
         for ci in 0..n_ctrl {
@@ -4639,6 +4708,51 @@ impl OzApp {
                         );
                     }
                 }
+                if c.is_pixlite()
+                    && let Some(found) = &pix_found
+                    && let Some(reach) = pix_reach.get(&id)
+                {
+                    if pix_tested.get(&id).is_some_and(|h| h == c.host.trim()) {
+                        // Ce que le projet envoie sur chaque sortie, contre ce que le PixLite annonce.
+                        let expected: Vec<crate::lednet::Expected> = layout
+                            .outputs
+                            .iter()
+                            .map(|&(o, s, n)| {
+                                let (u, ch) = c.dmx_address(s);
+                                (o, u, ch, n as u32)
+                            })
+                            .collect();
+                        for (level, line) in crate::lednet::diagnose(&c.host, c.protocol, c.universe, &expected, found, reach) {
+                            diag_line(ui, level, &line);
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            // Un PixLite entendu à une autre adresse : la prendre d'un clic.
+                            for n in found.nodes.iter().filter(|n| n.kind == crate::lednet::Kind::Advatek && Some(n.ip) != reach.ip) {
+                                if ui
+                                    .button(with_icon(ic::CHECK_SQUARE, &format!("Utiliser {}", n.ip)))
+                                    .on_hover_text(format!("Met l'adresse de {} dans ce contrôleur, avec son protocole, puis refait le test", n.title()))
+                                    .clicked()
+                                {
+                                    c.host = n.ip.to_string();
+                                    if let Some(p) = n.protocol {
+                                        c.protocol = p;
+                                        c.universe = c.universe.max(p.first_universe());
+                                    }
+                                    retest = true;
+                                }
+                            }
+                            // Le bon PixLite, mais pas le bon protocole.
+                            if let Some(p) = reach.ip.and_then(|ip| found.nodes.iter().find(|n| n.ip == ip)).and_then(|n| n.protocol).filter(|p| *p != c.protocol)
+                                && ui.button(format!("Passer en {}", p.label())).on_hover_text("Envoie les couleurs dans le protocole que ce PixLite attend").clicked()
+                            {
+                                c.protocol = p;
+                                c.universe = c.universe.max(p.first_universe());
+                            }
+                        });
+                    } else {
+                        ui.label(egui::RichText::new("Adresse modifiée depuis le dernier test : relancez « Tester la liaison ».").small().color(TEXT_WEAK));
+                    }
+                }
                 if let Some(note) = self.led.import_notes.get(&id) {
                     ui.label(egui::RichText::new(with_icon(ic::CHECK_SQUARE, note)).small().color(ACCENT));
                 }
@@ -4678,6 +4792,22 @@ impl OzApp {
                     {
                         self.led.confirm_push = Some(id);
                     }
+                    if !wled {
+                        if ui
+                            .add_enabled(!pix_running, egui::Button::new(with_icon(ic::PULSE, "Tester la liaison")))
+                            .on_hover_text(
+                                "Vérifie que cette adresse est sur un réseau de cet ordinateur et qu'un appareil y répond, puis appelle les PixLite \
+                                 sur toutes les cartes réseau : celui-ci répond même s'il est réglé sur un autre réseau, et dit son adresse, son protocole \
+                                 et ses sorties. Environ trois secondes. Rien n'est modifié dans le PixLite.",
+                            )
+                            .clicked()
+                        {
+                            retest = true;
+                        }
+                        if pix_running {
+                            ui.spinner();
+                        }
+                    }
                     if attached == 0
                         && n_ctrl > 1
                         && ui.add(theme::icon_button(ic::TRASH).small().frame(false)).on_hover_text("Supprimer ce contrôleur").clicked()
@@ -4690,6 +4820,12 @@ impl OzApp {
         }
         if let Some(ci) = remove {
             self.project.leds.controllers.remove(ci);
+        }
+        if retest {
+            self.probe_pixlites();
+        }
+        if pix_running {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
         }
         ui.horizontal(|ui| {
             if ui.button(with_icon(ic::PLUS, "Ajouter un WLED")).clicked() {
@@ -4721,7 +4857,7 @@ impl OzApp {
                 .add_enabled(!running, egui::Button::new(with_icon(ic::MAGNIFYING_GLASS, "Chercher les WLED et Gledopto")))
                 .on_hover_text(
                     "Essaie toutes les adresses du réseau local de cet ordinateur (une vingtaine de secondes) et montre les contrôleurs WLED qui répondent : \
-                     ESP32, Gledopto et autres contrôleurs livrés avec WLED. Un PixLite ne répond pas à cette recherche.",
+                     ESP32, Gledopto et autres contrôleurs livrés avec WLED. Un PixLite n'y répond pas : il a sa propre recherche, juste en dessous.",
                 )
                 .clicked()
             {
@@ -4752,6 +4888,7 @@ impl OzApp {
         });
         if let Some(e) = note.strip_prefix("Erreur : ") {
             ui.label(egui::RichText::new(e).small().color(theme::DANGER));
+            self.pixlite_scan_ui(ui);
             return;
         }
         if total > 0 && !running {
@@ -4811,6 +4948,175 @@ impl OzApp {
                 );
             });
         }
+        ui.add_space(4.0);
+        self.pixlite_scan_ui(ui);
+    }
+
+    /// Lance la recherche des PixLite et le test de l'adresse de ceux du projet (en arrière-plan).
+    fn probe_pixlites(&mut self) {
+        let mut p = self.led.pix.lock().unwrap();
+        if p.running {
+            return;
+        }
+        p.running = true;
+        let targets: Vec<(u32, String)> = self.project.leds.controllers.iter().filter(|c| c.is_pixlite()).map(|c| (c.id, c.host.clone())).collect();
+        let into = self.led.pix.clone();
+        std::thread::spawn(move || crate::lednet::probe(targets, &into));
+    }
+
+    /// Recherche des PixLite (Advatek) et des appareils Art-Net, sur toutes les cartes réseau.
+    fn pixlite_scan_ui(&mut self, ui: &mut egui::Ui) {
+        use crate::lednet::Kind;
+        let (running, found) = {
+            let p = self.led.pix.lock().unwrap();
+            (p.running, p.found.clone())
+        };
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!running, egui::Button::new(with_icon(ic::MAGNIFYING_GLASS, "Chercher les PixLite")))
+                .on_hover_text(
+                    "Appelle les PixLite (Advatek) et les appareils Art-Net sur toutes les cartes réseau de cet ordinateur. Un PixLite répond même \
+                     s'il est réglé sur un autre réseau que l'ordinateur : on voit alors son adresse. Environ trois secondes ; rien n'est modifié.",
+                )
+                .clicked()
+            {
+                self.probe_pixlites();
+            }
+            if running {
+                ui.spinner();
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
+            }
+        });
+        let Some(found) = found else { return };
+        if found.ifaces.is_empty() {
+            ui.label(egui::RichText::new("Cet ordinateur n'est relié à aucun réseau : ni câble branché, ni Wi-Fi.").small().color(theme::DANGER));
+        } else {
+            let nets: Vec<String> = found.ifaces.iter().map(crate::lednet::Iface::label).collect();
+            ui.label(egui::RichText::new(format!("Cet ordinateur : {}", nets.join("  ·  "))).small().color(TEXT_WEAK));
+        }
+        if found.nodes.is_empty() && !running {
+            ui.label(
+                egui::RichText::new(
+                    "Aucun PixLite ni appareil Art-Net n'a répondu. Vérifiez le voyant de la prise réseau du PixLite et son câble, qu'il est sur le même \
+                     switch que cet ordinateur, et que le pare-feu laisse passer OZ Mapping.",
+                )
+                .small()
+                .color(WARN),
+            );
+        }
+        for note in &found.notes {
+            ui.label(egui::RichText::new(with_icon(ic::WARNING, note)).small().color(WARN));
+        }
+        for n in &found.nodes {
+            let host = n.ip.to_string();
+            let known = self.project.leds.controllers.iter().any(|c| c.host.trim() == host);
+            let reachable = found.ifaces.iter().any(|i| i.contains(n.ip));
+            theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(n.title()).strong().color(TEXT));
+                    ui.label(egui::RichText::new(&host).color(ACCENT));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if known {
+                            ui.label(egui::RichText::new(with_icon(ic::CHECK_SQUARE, "dans le projet")).small().color(TEXT_WEAK));
+                        } else if ui
+                            .button(with_icon(ic::PLUS, "Ajouter"))
+                            .on_hover_text("Ajoute ce contrôleur au projet avec son adresse et son protocole (ou complète le PixLite qui n'a pas encore d'adresse)")
+                            .clicked()
+                        {
+                            let setup = &mut self.project.leds;
+                            let ci = match setup.controllers.iter().position(|c| c.is_pixlite() && c.host.trim().is_empty()) {
+                                Some(ci) => ci,
+                                None => {
+                                    let id = setup.next_controller_id();
+                                    // Le plus petit modèle qui a assez de sorties (16 si on ne sait pas).
+                                    let model = match n.outputs.len() {
+                                        0 => 2,
+                                        k => leds::PIXLITE_MODELS.iter().position(|(_, outs)| *outs >= k).unwrap_or(leds::PIXLITE_MODELS.len() - 1),
+                                    };
+                                    setup.controllers.push(leds::Controller::pixlite(id, &n.title(), model));
+                                    setup.controllers.len() - 1
+                                }
+                            };
+                            let c = &mut setup.controllers[ci];
+                            c.host = host.clone();
+                            if let Some(p) = n.protocol {
+                                c.protocol = p;
+                            }
+                            if let Some(first) = n.outputs.first() {
+                                c.universe = first.universe;
+                            }
+                            c.universe = c.universe.max(c.protocol.first_universe());
+                        }
+                    });
+                });
+                let summary = n.summary();
+                if !summary.is_empty() {
+                    ui.label(egui::RichText::new(summary).small().color(TEXT_WEAK));
+                }
+                if !reachable {
+                    let mask = n.mask.unwrap_or(std::net::Ipv4Addr::new(255, 255, 255, 0));
+                    ui.label(
+                        egui::RichText::new(with_icon(
+                            ic::WARNING,
+                            &format!(
+                                "Cette adresse n'est pas sur un réseau de cet ordinateur : les images ne lui parviendront pas. Donnez à la carte réseau qui lui est reliée \
+                                 une adresse fixe comme {} (masque {mask}).",
+                                crate::lednet::suggest_for(n.ip)
+                            ),
+                        ))
+                        .small()
+                        .color(WARN),
+                    );
+                } else if n.kind == Kind::ArtNet {
+                    ui.label(egui::RichText::new("N'a pas répondu à l'appel PixLite : peut-être un autre appareil Art-Net.").small().color(TEXT_WEAK));
+                }
+            });
+        }
+        if !running
+            && ui
+                .small_button(with_icon(ic::COPY, "Copier le rapport"))
+                .on_hover_text("Copie les cartes réseau, les appareils trouvés, le test de chaque PixLite du projet et les réponses brutes : à coller dans un message pour demander de l'aide")
+                .clicked()
+        {
+            if let Some(report) = self.pixlite_report() {
+                ui.ctx().copy_text(report);
+            }
+        }
+    }
+
+    /// Rapport de la dernière recherche terminée : cartes réseau, appareils, test de chaque
+    /// PixLite du projet (avec ses sorties), réponses brutes.
+    fn pixlite_report(&self) -> Option<String> {
+        let p = self.led.pix.lock().unwrap();
+        if p.running {
+            return None;
+        }
+        let found = p.found.as_ref()?;
+        let setup = &self.project.leds;
+        let lines: Vec<(String, Vec<(crate::lednet::Level, String)>)> = setup
+            .controllers
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.is_pixlite())
+            .filter_map(|(ci, c)| {
+                let reach = p.reach.get(&c.id)?;
+                let expected: Vec<crate::lednet::Expected> = setup
+                    .layout(ci)
+                    .outputs
+                    .iter()
+                    .map(|&(o, s, n)| {
+                        let (u, ch) = c.dmx_address(s);
+                        (o, u, ch, n as u32)
+                    })
+                    .collect();
+                Some((
+                    format!("{} (adresse {}, {}, premier univers {})", c.name, c.host.trim(), c.protocol.label(), c.universe),
+                    crate::lednet::diagnose(&c.host, c.protocol, c.universe, &expected, found, reach),
+                ))
+            })
+            .collect();
+        Some(crate::lednet::report(found, &lines))
     }
 
     /// Confirmation avant d'écrire la configuration dans un WLED (il redémarre).
@@ -5120,7 +5426,11 @@ impl OzApp {
                     }
                     _ => {
                         let listening = self.rhythm.source.is_sound() && self.rhythm.input.is_some();
-                        show_ui(ui, &mut sc.show, &mut self.led.show, listening);
+                        if let Some(req) = show_ui(ui, &mut sc.show, &self.led.show, listening, None) {
+                            // Un moment imposé à la main vaut pour toute l'installation.
+                            self.led.show.request(req);
+                            self.led.group_shows.values_mut().for_each(|p| p.request(req));
+                        }
                     }
                 }
             }
@@ -5143,14 +5453,22 @@ impl OzApp {
             ui.label(egui::RichText::new("Ce groupe suit l'effet général. Choisissez un effet ci-dessous pour lui en donner un à lui.").small().color(TEXT_WEAK));
         }
         let current = g.effect.as_ref().map(|e| (e.source, e.scenario));
-        if let Some((src, kind)) = effect_chips(ui, current, false, false) {
+        // Un enchaînement (au hasard, ou scénario musical du groupe) choisit lui-même les effets.
+        let chain = g.effect.as_ref().is_some_and(|e| e.source == Source::Scenario && (e.chain || e.show.on));
+        if let Some((src, kind)) = effect_chips(ui, current, chain, false) {
             let e = g.effect.get_or_insert_with(leds::GroupEffect::default);
             e.source = src;
             if let Some(k) = kind {
                 e.scenario = k;
+                e.chain = false;
+                e.show.on = false;
             }
         }
         let Some(e) = &mut g.effect else { return };
+        if chain {
+            let what = if e.show.on { "Scénario musical du groupe" } else { "Enchaînement au hasard" };
+            ui.label(egui::RichText::new(format!("{what} en cours : cliquez un effet pour vous y arrêter.")).small().color(ACCENT));
+        }
         if matches!(e.source, Source::Video | Source::VideoAverage) && out_names.len() > 1 {
             ui.horizontal(|ui| {
                 ui.label("Sortie suivie");
@@ -5163,7 +5481,43 @@ impl OzApp {
                 });
             });
         }
-        tune_ui(ui, ("group", gid), e.source, e.source.knobs(e.scenario), &mut e.color, &mut e.palette, &mut e.tune, "Automatique : la palette de l'effet général", false);
+        let knobs = if chain { CHAIN_KNOBS } else { e.source.knobs(e.scenario) };
+        tune_ui(ui, ("group", gid), e.source, knobs, &mut e.color, &mut e.palette, &mut e.tune, "Automatique : la palette de l'effet général", false);
+        if e.source == Source::Scenario {
+            family_title(ui, "Enchaînement de ce groupe");
+            // 0 : un seul effet ; 1 : au hasard ; 2 : scénario musical.
+            let mode = if e.show.on { 2 } else { usize::from(e.chain) };
+            let mut pick = mode;
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut pick, 0, "Un seul effet").on_hover_text("L'effet choisi ci-dessus, tant que vous n'en changez pas");
+                ui.selectable_value(&mut pick, 1, with_icon(ic::SHUFFLE, "Au hasard"))
+                    .on_hover_text("Ce groupe change d'effet tout seul, pile sur les mesures (jamais ceux qui clignotent fort)");
+                ui.selectable_value(&mut pick, 2, with_icon(ic::WAVEFORM, "Scénario musical")).on_hover_text(
+                    "Ce groupe a son propre scénario musical : ses effets, sa luminosité et sa palette pour le calme, la montée, le drop et le plein régime.\n\
+                     Tous les groupes écoutent le même morceau : ils changent de moment ensemble, chacun avec ses effets.",
+                );
+            });
+            if pick != mode {
+                e.chain = pick == 1;
+                e.show.on = pick == 2;
+            }
+            match pick {
+                0 => {}
+                1 => {
+                    e.chain_bars = e.chain_bars.clamp(1, 64);
+                    fit_slider(ui, "Mesures par effet", egui::Slider::new(&mut e.chain_bars, 1..=64).logarithmic(true));
+                }
+                _ => {
+                    let listening = self.rhythm.source.is_sound() && self.rhythm.input.is_some();
+                    let idle = crate::show::Player::default();
+                    let player = self.led.group_shows.get(&gid).unwrap_or(&idle);
+                    if let Some(req) = show_ui(ui, &mut e.show, player, listening, Some(gid)) {
+                        self.led.show.request(req);
+                        self.led.group_shows.values_mut().for_each(|p| p.request(req));
+                    }
+                }
+            }
+        }
         family_title(ui, "Ce groupe");
         percent_slider(ui, &mut e.brightness, "Luminosité du groupe");
         theme::toggle(ui, &mut e.sound, "Réagit au son").on_hover_text("Suit les réglages de l'onglet Son");
@@ -5279,15 +5633,20 @@ const LED_FAMILIES: [(&str, &[LedFx]); 11] = {
 
 /// Scénario musical : choix parmi ceux proposés, moment en cours et boutons pour l'imposer,
 /// réglages d'ensemble, puis les effets de chaque moment.
-fn show_ui(ui: &mut egui::Ui, show: &mut crate::show::Show, player: &mut crate::show::Player, listening: bool) {
+///
+/// Rend le moment demandé à la main (`Some(None)` : retour à l'automatique) : à passer à tous
+/// les lecteurs, pour que toute l'installation change ensemble. `target` : le groupe dont c'est
+/// le scénario (aucun : celui de toutes les LEDs).
+fn show_ui(ui: &mut egui::Ui, show: &mut crate::show::Show, player: &crate::show::Player, listening: bool, target: Option<u32>) -> Option<Option<crate::show::Moment>> {
     use crate::show::{Moment, Preset};
     let weak = |t: &str| egui::RichText::new(t).small().color(TEXT_WEAK);
+    let mut request = None;
     // ---- Scénario proposé.
     let current = show.preset();
     ui.horizontal(|ui| {
         ui.label("Scénario");
         let shown = current.map_or("Personnalisé", Preset::name);
-        egui::ComboBox::from_id_salt("led_show_preset").selected_text(shown).width(200.0).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt(("led_show_preset", target)).selected_text(shown).width(200.0).show_ui(ui, |ui| {
             for p in Preset::ALL {
                 let harsh = p.show().harsh();
                 let text = if harsh { with_icon(ic::WARNING, p.name()) } else { p.name().to_owned() };
@@ -5326,11 +5685,11 @@ fn show_ui(ui: &mut egui::Ui, show: &mut crate::show::Show, player: &mut crate::
             .on_hover_text(if listening { "La musique décide : la grosse caisse et le volume donnent les moments" } else { "Plein régime sur le tempo, jusqu'à ce que vous imposiez un moment" })
             .clicked()
         {
-            player.request(None);
+            request = Some(None);
         }
         for m in [Moment::Calm, Moment::Build, Moment::Groove] {
             if ui.selectable_label(held == Some(m), m.name()).on_hover_text(format!("Impose ce moment jusqu'à nouvel ordre. {}", m.hint())).clicked() {
-                player.request(Some(m));
+                request = Some(Some(m));
             }
         }
         if ui
@@ -5338,7 +5697,7 @@ fn show_ui(ui: &mut egui::Ui, show: &mut crate::show::Show, player: &mut crate::
             .on_hover_text("Déclenche le drop tout de suite : éclair, effets du drop pendant sa durée, puis retour au plein régime (et à l'écoute de la musique)")
             .clicked()
         {
-            player.request(Some(Moment::Drop));
+            request = Some(Some(Moment::Drop));
         }
     });
     if listening {
@@ -5365,6 +5724,11 @@ fn show_ui(ui: &mut egui::Ui, show: &mut crate::show::Show, player: &mut crate::
         .on_hover_text("Après ce nombre de mesures, le drop laisse la place au plein régime");
     percent_slider(ui, &mut show.flash, "Éclair à l'impact du drop")
         .on_hover_text("Éclair blanc sur le coup de grosse caisse qui lance le drop, d'autant plus fort que le break était bas. 0 : pas d'éclair.");
+    percent_slider(ui, &mut show.dim, "Jeux de luminosité quand le drop dure").on_hover_text(
+        "Passé la première mesure du drop (deux secondes environ), la lumière joue sur les temps au lieu de rester à plat : coups qui retombent, \
+         poursuite d'un groupe à l'autre, un groupe sur deux en alternance, vague, et un roulement ou une montée pour finir chaque phrase de quatre mesures. \
+         Le jeu change à chaque mesure. En plein régime, la même chose en plus léger. 0 : lumière constante.",
+    );
     fit_slider(ui, "Sensibilité aux breaks", egui::Slider::new(&mut show.sensitivity, 0.4..=2.5).logarithmic(true))
         .on_hover_text("Plus haut : un court silence de la grosse caisse suffit à passer au calme. Plus bas : seuls les vrais breaks comptent.");
     // ---- Chaque moment.
@@ -5372,7 +5736,7 @@ fn show_ui(ui: &mut egui::Ui, show: &mut crate::show::Show, player: &mut crate::
     for m in Moment::ALL {
         let playing = m == moment;
         let title = egui::RichText::new(format!("{} · {} effet(s)", m.name(), show.phase(m).kinds.len()));
-        egui::CollapsingHeader::new(if playing { title.color(tint) } else { title }).id_salt(("led_show_phase", m.name())).show(ui, |ui| {
+        egui::CollapsingHeader::new(if playing { title.color(tint) } else { title }).id_salt(("led_show_phase", m.name(), target)).show(ui, |ui| {
             ui.label(weak(m.hint()));
             let ph = show.phase_mut(m);
             let mut remove = None;
@@ -5427,11 +5791,12 @@ fn show_ui(ui: &mut egui::Ui, show: &mut crate::show::Show, player: &mut crate::
                 .on_hover_text("La lumière frappe sur chaque coup de grosse caisse (ou chaque temps, sans son écouté) et retombe entre deux. 0 : lumière constante.");
             ui.horizontal(|ui| {
                 ui.label("Palette");
-                palette_combo(ui, ("led_show_palette", m.name()), &mut ph.palette, "Automatique : la palette de l'effet général");
+                palette_combo(ui, ("led_show_palette", m.name(), target), &mut ph.palette, "Automatique : la palette de l'effet général");
             });
         });
     }
     ui.ctx().request_repaint();
+    request
 }
 
 /// Réglages montrés pendant l'enchaînement au hasard : ceux de tous les scénarios.
@@ -5567,6 +5932,18 @@ fn tune_ui(
             }
         });
     }
+}
+
+/// Une ligne du test d'un PixLite, à la couleur de sa gravité.
+fn diag_line(ui: &mut egui::Ui, level: crate::lednet::Level, line: &str) {
+    use crate::lednet::Level;
+    let (icon, color) = match level {
+        Level::Good => (ic::CHECK_SQUARE, ACCENT),
+        Level::Note => (ic::INFO, TEXT_WEAK),
+        Level::Warn => (ic::WARNING, WARN),
+        Level::Bad => (ic::PROHIBIT, theme::DANGER),
+    };
+    ui.label(egui::RichText::new(with_icon(icon, line)).small().color(color));
 }
 
 /// Ce qui a été lu sur un contrôleur WLED : ses sorties, ses segments, et les réglages qui gênent.

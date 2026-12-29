@@ -106,6 +106,9 @@ pub struct Show {
     pub flash: f32,
     /// Sensibilité aux breaks (1 : normale ; plus : un court silence de la grosse caisse suffit).
     pub sensitivity: f32,
+    /// Jeux de luminosité quand le drop dure (0 : lumière à plat, 1 : jusqu'au noir) : pompe sur
+    /// les temps, poursuite, alternance, roulement en fin de phrase. Plus léger en plein régime.
+    pub dim: f32,
 }
 
 impl Default for Show {
@@ -137,7 +140,7 @@ impl Show {
     pub fn preset(&self) -> Option<Preset> {
         Preset::ALL.into_iter().find(|p| {
             let s = p.show();
-            Moment::ALL.into_iter().all(|m| s.phase(m) == self.phase(m)) && (s.bars, s.drop_bars, s.flash) == (self.bars, self.drop_bars, self.flash)
+            Moment::ALL.into_iter().all(|m| s.phase(m) == self.phase(m)) && (s.bars, s.drop_bars, s.flash, s.dim) == (self.bars, self.drop_bars, self.flash, self.dim)
         })
     }
 
@@ -152,6 +155,7 @@ impl Show {
         self.drop_bars = self.drop_bars.clamp(1, 64);
         self.flash = if self.flash.is_finite() { self.flash.clamp(0.0, 1.0) } else { 0.0 };
         self.sensitivity = if self.sensitivity.is_finite() { self.sensitivity.clamp(0.4, 2.5) } else { 1.0 };
+        self.dim = if self.dim.is_finite() { self.dim.clamp(0.0, 1.0) } else { 0.0 };
         for m in Moment::ALL {
             let p = self.phase_mut(m);
             p.brightness = if p.brightness.is_finite() { p.brightness.clamp(0.0, 1.0) } else { 1.0 };
@@ -200,7 +204,7 @@ impl Preset {
 
     pub fn show(self) -> Show {
         let p = Phase::new;
-        let base = Show { on: true, calm: Phase::default(), build: Phase::default(), drop: Phase::default(), groove: Phase::default(), bars: 8, drop_bars: 8, flash: 1.0, sensitivity: 1.0 };
+        let base = Show { on: true, calm: Phase::default(), build: Phase::default(), drop: Phase::default(), groove: Phase::default(), bars: 8, drop_bars: 8, flash: 1.0, sensitivity: 1.0, dim: 0.6 };
         match self {
             Preset::Club => Show {
                 calm: p(&[K::Breathe, K::Aurora, K::Noise, K::Wave, K::Stars, K::Twinkle], 0.45, 0.5, 0.0),
@@ -223,6 +227,7 @@ impl Preset {
                 groove: p(&[K::Wave, K::Gradient, K::Colorloop, K::Noise, K::Aurora, K::Pacifica], 0.7, 1.0, 0.0),
                 bars: 16,
                 flash: 0.0,
+                dim: 0.0,
                 ..base
             },
             Preset::Spectrum => Show {
@@ -231,6 +236,7 @@ impl Preset {
                 drop: p(&[K::FxEnergy, K::FxPower, K::FxEqualizer, K::FxBar, K::FxBlocks], 1.0, 1.0, 0.25),
                 groove: p(&[K::FxScroll, K::FxWavelength, K::FxEqualizer, K::FxMagnitude, K::FxRain, K::FxScan, K::FxPixels], 0.9, 1.0, 0.0),
                 flash: 0.7,
+                dim: 0.4,
                 ..base
             },
             Preset::Fire => {
@@ -243,6 +249,7 @@ impl Preset {
                     build: hot(p(&[K::Fire, K::Popcorn, K::Twinkle], 0.7, 1.0, 0.0)),
                     drop: hot(p(&[K::FxFire, K::Fireworks, K::Meteor, K::BeatWaves], 1.0, 1.0, 0.3)),
                     groove: hot(p(&[K::Fire, K::Meteor, K::Comets, K::Drip, K::Glitter], 0.85, 1.0, 0.1)),
+                    dim: 0.4,
                     ..base
                 }
             }
@@ -252,6 +259,7 @@ impl Preset {
                 drop: p(&[K::FxStrobe, K::StrobeMega, K::TnVolley, K::BeatWaves, K::FxBar], 1.0, 1.0, 0.5),
                 groove: p(&[K::Bpm, K::Chase, K::TriChase, K::Comets, K::Sequence, K::FxMultiBar], 0.9, 1.0, 0.25),
                 bars: 4,
+                dim: 0.8,
                 ..base
             },
         }
@@ -286,6 +294,84 @@ pub struct Heard {
     pub kick_env: f32,
 }
 
+/// Jeu de luminosité d'une mesure.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DimKind {
+    /// Lumière à plat.
+    #[default]
+    None,
+    /// Coup de lumière sur chaque temps, qui retombe jusqu'au suivant.
+    Pump,
+    /// La même chose un temps sur deux.
+    Half,
+    /// Une zone de lumière traverse l'installation à chaque temps.
+    Chase,
+    /// Un groupe sur deux, en alternance à chaque temps.
+    Split,
+    /// La lumière monte pendant toute la mesure.
+    Swell,
+    /// Une vague lente le long de l'installation.
+    Wave,
+    /// Coups sur les temps, et un roulement serré sur le dernier.
+    Stutter,
+}
+
+/// Jeu de luminosité en cours : lequel, sa profondeur et où on en est dans la mesure.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Dimmer {
+    pub kind: DimKind,
+    /// 0 : sans effet ; 1 : les creux vont jusqu'au noir.
+    pub depth: f32,
+    /// Temps écoulés depuis le début de la mesure (0 à 4).
+    pub beat: f32,
+    /// Sens de la poursuite (il change d'une mesure à l'autre).
+    pub flip: bool,
+}
+
+impl Dimmer {
+    /// Luminosité (0-1) d'une LED : `pos` est sa place le long de l'installation (0-1), `odd`
+    /// dit si elle est dans un groupe de rang impair.
+    pub fn at(&self, pos: f32, odd: bool) -> f32 {
+        let depth = self.depth.clamp(0.0, 1.0);
+        if depth <= 0.0 || self.kind == DimKind::None {
+            return 1.0;
+        }
+        let b = self.beat.clamp(0.0, 4.0);
+        let f = b.fract();
+        // 1 sur le coup, puis ça retombe.
+        let hit = |x: f32, fall: f32| (-fall * x).exp();
+        let level = match self.kind {
+            DimKind::None => 1.0,
+            DimKind::Pump => hit(f, 3.5),
+            DimKind::Half => hit(b % 2.0 / 2.0, 3.0),
+            DimKind::Chase => {
+                let head = if self.flip { 1.0 - f } else { f };
+                let d = (pos - head).abs();
+                (1.0 - d.min(1.0 - d) / 0.3).max(0.0)
+            }
+            DimKind::Split => {
+                if (b as u32).is_multiple_of(2) != odd {
+                    hit(f, 2.5)
+                } else {
+                    0.0
+                }
+            }
+            DimKind::Swell => (b / 4.0).powf(1.5),
+            DimKind::Wave => 0.5 + 0.5 * (std::f32::consts::TAU * (pos * 1.5 - b / 2.0)).cos(),
+            DimKind::Stutter => {
+                if b < 3.0 {
+                    hit(f, 3.5)
+                } else if ((f * 4.0) as u32).is_multiple_of(2) {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+        };
+        1.0 - depth * (1.0 - level.clamp(0.0, 1.0))
+    }
+}
+
 /// Consigne du lecteur pour l'image : l'effet à jouer (et celui qu'il remplace, pendant le
 /// fondu), l'horloge de chacun, la luminosité, l'éclair du drop et les paillettes de la montée.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -304,6 +390,45 @@ pub struct Cue {
     pub brightness: f32,
     pub flash: f32,
     pub sparkle: f32,
+    /// Jeu de luminosité du drop qui dure (voir `Show::dim`).
+    pub dim: Dimmer,
+}
+
+/// Horloge qui en suit une autre sans jamais sauter ni reculer : c'est elle qui fait avancer
+/// les effets. Les temps entendus recalent l'horloge du lecteur par à-coups (un coup de grosse
+/// caisse un peu en avance, un tempo mal estimé) ; jouer ces à-coups tels quels faisait hoqueter
+/// les effets sur chaque coup. Celle-ci rattrape l'écart en allant jusqu'à un quart plus vite ou
+/// plus lentement, pas plus.
+#[derive(Clone, Copy, Debug, Default)]
+struct Glide {
+    pos: f64,
+    /// Temps par seconde, lissés.
+    rate: f64,
+}
+
+impl Glide {
+    /// Avance de `dt` secondes vers `target`. Rend le nombre entier de temps repris d'un coup
+    /// quand l'écart est trop grand pour être rattrapé (tempo retapé) : 0 d'ordinaire.
+    fn follow(&mut self, target: f64, dt: f64, period: f64) -> f64 {
+        let nominal = 1.0 / period;
+        if self.rate <= 0.0 {
+            self.rate = nominal;
+            self.pos = target;
+            return 0.0;
+        }
+        self.rate += (nominal - self.rate) * (1.0 - (-dt / 0.4).exp());
+        let step = dt * self.rate;
+        self.pos += step;
+        let mut gap = target - self.pos;
+        let mut whole = 0.0;
+        if gap.abs() > 4.0 {
+            whole = gap.round();
+            self.pos += whole;
+            gap -= whole;
+        }
+        self.pos += (gap * (1.0 - (-dt / 0.3).exp())).clamp(-0.25 * step, 0.25 * step);
+        whole
+    }
 }
 
 /// Effet en cours de lecture, avec son horloge : `from_t` au temps `from_beat`, puis `speed`
@@ -333,8 +458,14 @@ pub struct Player {
     mode: u8,
     last: Option<f64>,
     dt: f64,
-    /// Nos temps : un entier tombe sur chaque coup de grosse caisse.
+    /// Nos temps : un entier tombe sur chaque coup de grosse caisse. Sert à décider (mesures,
+    /// durée du drop) ; ce qu'on voit avance avec `fx`, qui la suit sans à-coup.
     clock: f64,
+    /// Horloge des effets du lecteur, et celle donnée aux effets joués hors scénario.
+    fx: Glide,
+    out: Glide,
+    /// Numéro du moment en cours (pour tirer ses jeux de luminosité).
+    serial: u32,
     last_kick: Option<f64>,
     /// Temps sans grosse caisse avant le coup de cette image, et coups d'affilée (à moins d'un
     /// temps et demi l'un de l'autre).
@@ -383,6 +514,9 @@ impl Default for Player {
             last: None,
             dt: 0.0,
             clock: 0.0,
+            fx: Glide::default(),
+            out: Glide::default(),
+            serial: 0,
             last_kick: None,
             gap_before: f64::MAX,
             row: 0,
@@ -429,6 +563,11 @@ impl Player {
         self.cur.kind
     }
 
+    /// Position dans les temps, sans à-coup : l'horloge des effets joués hors scénario.
+    pub fn beats(&self) -> f64 {
+        self.out.pos
+    }
+
     /// Mesures avant le prochain changement d'effet.
     pub fn bars_left(&self) -> f64 {
         ((self.next_change - self.clock) / 4.0).max(0.0)
@@ -472,20 +611,26 @@ impl Player {
             self.brightness = 1.0;
             self.flash_amp = 0.0;
         }
-        let (kinds, bars, fade, phase): (Vec<K>, u32, f64, Phase) = match program {
+        let (kinds, bars, fade, phase, dim): (Vec<K>, u32, f64, Phase, f32) = match program {
             Program::Off => {
                 self.request = None;
                 return Cue::default();
             }
             Program::Random { bars, fade } => {
                 self.request = None;
-                (K::ALL.into_iter().filter(|k| !k.harsh()).collect(), bars, f64::from(fade.max(0.0)), Phase::default())
+                (K::ALL.into_iter().filter(|k| !k.harsh()).collect(), bars, f64::from(fade.max(0.0)), Phase::default(), 0.0)
             }
             Program::Show(show) => {
                 self.detect(show, &h, period);
                 let phase = show.phase(self.moment).clone();
                 let kinds = if phase.kinds.is_empty() { show.groove.kinds.clone() } else { phase.kinds.clone() };
-                (kinds, show.bars, period, phase)
+                // Les jeux de luminosité : en entier pendant le drop, en plus léger en plein régime.
+                let dim = match self.moment {
+                    Moment::Drop => show.dim,
+                    Moment::Groove => show.dim * 0.4,
+                    Moment::Calm | Moment::Build => 0.0,
+                };
+                (kinds, show.bars, period, phase, dim.clamp(0.0, 1.0))
             }
         };
         let span = f64::from(bars.clamp(1, 64) * 4);
@@ -511,7 +656,7 @@ impl Player {
         self.cur.palette = phase.palette;
         let pace = f64::from(phase.pace());
         if (self.cur.speed - pace).abs() > 1e-6 {
-            self.cur = Layer { from_t: self.cur.t(self.clock), from_beat: self.clock, speed: pace, ..self.cur };
+            self.cur = Layer { from_t: self.cur.t(self.fx.pos), from_beat: self.fx.pos, speed: pace, ..self.cur };
         }
         // Montée : de plus en plus pressante.
         let ramp = if self.moment == Moment::Build { 1.0 - (-(self.clock - self.moment_beat).max(0.0) / 8.0).exp() as f32 } else { 0.0 };
@@ -525,15 +670,43 @@ impl Player {
             moment: self.moment,
             kind: self.cur.kind,
             palette: self.cur.palette,
-            t: self.cur.t(self.clock) as f32,
+            t: self.cur.t(self.fx.pos) as f32,
             prev: self.prev.kind,
             prev_palette: self.prev.palette,
-            prev_t: self.prev.t(self.clock) as f32,
+            prev_t: self.prev.t(self.fx.pos) as f32,
             mix: mix * mix * (3.0 - 2.0 * mix),
             brightness: self.brightness * (1.0 - punch),
             flash: self.flash_amp * (-(h.now - self.flash_at).max(0.0) / 0.22).exp() as f32,
             sparkle: ramp,
+            dim: self.dimmer(dim),
         }
+    }
+
+    /// Jeu de luminosité de la mesure en cours. Le premier coup du drop garde toute sa force :
+    /// le jeu ne commence qu'à sa deuxième mesure (deux secondes environ). Ensuite un jeu par
+    /// mesure, jamais deux fois le même de suite, et un roulement ou une montée pour finir
+    /// chaque phrase de quatre. En plein régime, tout dure deux fois plus longtemps.
+    fn dimmer(&self, depth: f32) -> Dimmer {
+        let since = (self.fx.pos - self.moment_beat).max(0.0);
+        let bar = (since / 4.0) as u32;
+        let drop = self.moment == Moment::Drop;
+        if depth <= 0.0 || (drop && bar == 0) {
+            return Dimmer::default();
+        }
+        const POOL: [DimKind; 5] = [DimKind::Pump, DimKind::Chase, DimKind::Half, DimKind::Split, DimKind::Wave];
+        let slot = if drop { bar } else { bar / 2 };
+        let seed = self.seed ^ self.serial.wrapping_mul(0x9E37_79B9);
+        let draw = |slot: u32| (hash01(seed, slot, 53) * POOL.len() as f32) as usize % POOL.len();
+        let kind = if slot % 4 == 3 {
+            if hash01(seed, slot, 59) < 0.5 { DimKind::Stutter } else { DimKind::Swell }
+        } else {
+            let mut k = draw(slot);
+            if slot > 0 && (slot - 1) % 4 != 3 && draw(slot - 1) == k {
+                k = (k + 1) % POOL.len();
+            }
+            POOL[k]
+        };
+        Dimmer { kind, depth, beat: (since % 4.0) as f32, flip: bar % 2 == 1 }
     }
 
     /// Horloge et volume, que le lecteur joue ou non (le niveau de référence est prêt quand on
@@ -544,6 +717,7 @@ impl Player {
             self.last_kick = None;
             self.row = 0;
             self.rolls.clear();
+            self.glide(period);
             return;
         }
         self.clock += self.dt / period;
@@ -555,6 +729,7 @@ impl Player {
             self.clock += (self.clock.round() - self.clock) * if gap >= 2.0 { 1.0 } else { 0.5 };
             self.last_kick = Some(h.now);
         }
+        self.glide(period);
         for _ in 0..h.hits.min(4) {
             self.rolls.push_back(h.now);
         }
@@ -572,6 +747,15 @@ impl Player {
         } else if !calm {
             self.reference += (self.loud_slow - self.reference) * follow(40.0);
         }
+    }
+
+    /// Fait suivre l'horloge du lecteur à celles des effets. Un écart repris d'un coup (tempo
+    /// retapé) déplace d'autant le départ des effets en cours : ils ne bougent pas.
+    fn glide(&mut self, period: f64) {
+        let whole = self.fx.follow(self.clock, self.dt, period);
+        self.cur.from_beat += whole;
+        self.prev.from_beat += whole;
+        self.out.follow(self.clock, self.dt, period);
     }
 
     /// Reconnaît le moment du morceau.
@@ -677,6 +861,7 @@ impl Player {
         self.moment = m;
         self.moment_at = h.now;
         self.moment_beat = self.clock.round();
+        self.serial = self.serial.wrapping_add(1);
         self.signs = 0.0;
         self.sign_at = h.now;
         if m == Moment::Calm && !resume && from != Moment::Build {
@@ -691,6 +876,11 @@ impl Player {
             Moment::Build => period,
             Moment::Calm | Moment::Groove => 2.0 * period,
         };
+        if fade <= 0.0 {
+            // Coupe franche : l'effet d'avant disparaît, son horloge peut se recaler d'un coup,
+            // et le nouvel effet part pile sur le temps.
+            self.fx.pos = self.clock;
+        }
         self.switch(kind, phase, self.moment_beat, fade, h.now);
         self.next_change = self.moment_beat + f64::from(show.bars.clamp(1, 64) * 4);
         if m == Moment::Drop {
@@ -952,6 +1142,105 @@ mod tests {
         assert!(!p.step(Program::Off, Heard::default()).on);
     }
 
+    /// Le tempo annoncé (120) n'est pas tout à fait celui du morceau (126), et la grosse caisse
+    /// joue de temps en temps en avance : l'horloge du lecteur se recale à chaque coup, mais les
+    /// effets, eux, ne doivent ni sauter ni reculer.
+    #[test]
+    fn effects_never_hiccup_on_the_kicks() {
+        let show = Preset::Club.show();
+        let mut p = Player::default();
+        let beat = 60.0 / 126.0;
+        let (mut next_kick, mut kicks) = (4.0, 0u32);
+        let mut last: Option<(Cue, f64)> = None;
+        let (mut slowest, mut fastest) = (f64::MAX, f64::MIN);
+        let mut start = 0.0;
+        for f in 0..7000u64 {
+            let now = f as f64 / 100.0;
+            let kick = now >= next_kick;
+            if kick {
+                kicks += 1;
+                // Un coup sur huit arrive un quart de temps trop tôt, le suivant rattrape.
+                next_kick += beat
+                    * match kicks % 8 {
+                        7 => 0.75,
+                        0 => 1.25,
+                        _ => 1.0,
+                    };
+            }
+            let h = Heard { now, beat: 0.0, period: 0.5, kick, hits: 0, loud: 0.5, listening: true, kick_env: 0.0 };
+            let c = p.step(Program::Show(&show), h);
+            let out = p.beats();
+            if f == 1000 {
+                start = out;
+            }
+            if let Some((before, out_before)) = last {
+                // L'horloge donnée aux effets hors scénario : toujours en avant, à allure presque égale.
+                let step = out - out_before;
+                assert!((0.0149..0.0262).contains(&step), "image {f} : l'horloge avance de {step}");
+                // Celle de l'effet en cours (hors changement d'effet ou de moment).
+                if before.kind == c.kind && before.moment == c.moment && f > 500 {
+                    let step = f64::from(c.t - before.t);
+                    slowest = slowest.min(step);
+                    fastest = fastest.max(step);
+                }
+            }
+            last = Some((c, out));
+        }
+        assert!(slowest > 0.014 && fastest < 0.027, "pas de l'effet par image : de {slowest} à {fastest}");
+        // Et elle suit bien le morceau (126 temps par minute), pas le tempo annoncé.
+        let played = p.beats() - start;
+        assert!((played - 126.0).abs() < 2.0, "{played} temps en une minute");
+    }
+
+    #[test]
+    fn a_long_drop_plays_with_the_light() {
+        let show = Preset::Club.show();
+        let song = |b: f64| if b < 8.0 { (false, 0.0) } else { (true, 0.5) };
+        let mut d = Deck::new(show.clone());
+        d.play(70.0, song);
+        let drop = d.first(0.0, Moment::Drop).expect("drop non reconnu");
+        // Première mesure : le coup garde toute sa force, lumière à plat.
+        assert!(d.log.iter().filter(|(b, _)| (drop..drop + 3.9).contains(b)).all(|(_, c)| c.dim.kind == DimKind::None));
+        // Ensuite un jeu par mesure, jamais deux fois le même, et une fin de phrase toutes les quatre.
+        let kinds: Vec<DimKind> = (1..8).map(|bar| d.at(drop + f64::from(bar) * 4.0 + 2.0).dim.kind).collect();
+        assert!(kinds.iter().all(|k| *k != DimKind::None), "{kinds:?}");
+        assert!(kinds.windows(2).all(|w| w[0] != w[1]), "{kinds:?}");
+        assert!(matches!(kinds[2], DimKind::Stutter | DimKind::Swell) && matches!(kinds[6], DimKind::Stutter | DimKind::Swell), "{kinds:?}");
+        // La lumière descend vraiment, et remonte à fond.
+        let levels: Vec<f32> = d.log.iter().filter(|(b, _)| (drop + 4.0..drop + 31.0).contains(b)).map(|(_, c)| c.dim.at(0.3, false)).collect();
+        let (low, high) = levels.iter().fold((1.0f32, 0.0f32), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+        assert!(low < 0.5 && low >= 0.39 && high > 0.97, "de {low} à {high}");
+        // Plein régime : plus léger, un jeu pour deux mesures.
+        let g = d.at(drop + 45.0);
+        assert_eq!(g.moment, Moment::Groove);
+        assert!((g.dim.depth - 0.24).abs() < 0.01 && g.dim.kind != DimKind::None, "{:?}", g.dim);
+        // Réglé à zéro : lumière à plat tout du long.
+        let mut flat = Deck::new(Show { dim: 0.0, ..show });
+        flat.play(70.0, song);
+        assert!(flat.log.iter().all(|(_, c)| c.dim.at(0.3, false) == 1.0));
+    }
+
+    #[test]
+    fn dimmer_shapes() {
+        let at = |kind, beat: f32, pos: f32, odd| Dimmer { kind, depth: 1.0, beat, flip: false }.at(pos, odd);
+        // Pompe : à fond sur le temps, presque éteint juste avant le suivant.
+        assert!(at(DimKind::Pump, 2.0, 0.5, false) > 0.99 && at(DimKind::Pump, 2.95, 0.5, false) < 0.06);
+        // Un temps sur deux.
+        assert!(at(DimKind::Half, 1.0, 0.5, false) < 0.3 && at(DimKind::Half, 2.0, 0.5, false) > 0.99);
+        // Poursuite : la lumière est là où passe la tête, pas à l'autre bout.
+        assert!(at(DimKind::Chase, 0.2, 0.2, false) > 0.99 && at(DimKind::Chase, 0.2, 0.7, false) < 0.01);
+        // Alternance : les groupes pairs sur les temps pairs, les impairs sur les autres.
+        assert!(at(DimKind::Split, 0.05, 0.0, false) > 0.8 && at(DimKind::Split, 0.05, 0.0, true) < 0.01);
+        assert!(at(DimKind::Split, 1.05, 0.0, true) > 0.8 && at(DimKind::Split, 1.05, 0.0, false) < 0.01);
+        // Montée sur la mesure, roulement sur le dernier temps.
+        assert!(at(DimKind::Swell, 0.2, 0.0, false) < 0.05 && at(DimKind::Swell, 3.9, 0.0, false) > 0.9);
+        assert!(at(DimKind::Stutter, 3.1, 0.0, false) > 0.99 && at(DimKind::Stutter, 3.3, 0.0, false) < 0.01 && at(DimKind::Stutter, 3.6, 0.0, false) > 0.99);
+        // Profondeur : à moitié, les creux s'arrêtent à mi-hauteur ; à zéro, rien ne bouge.
+        let half = Dimmer { kind: DimKind::Split, depth: 0.5, beat: 0.5, flip: false };
+        assert!((half.at(0.0, true) - 0.5).abs() < 1e-6);
+        assert_eq!(Dimmer { depth: 0.0, ..half }.at(0.0, true), 1.0);
+    }
+
     #[test]
     fn presets_are_complete_and_recognised() {
         for preset in Preset::ALL {
@@ -976,6 +1265,7 @@ mod tests {
             let mut edited = s.clone();
             edited.drop.kinds.pop();
             assert_eq!(edited.preset(), None);
+            assert_eq!(Show { dim: 0.33, ..s.clone() }.preset(), None);
         }
         // Le scénario tunnel ne joue que des effets tunnel.
         let t = Preset::Tunnel.show();

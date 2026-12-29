@@ -2619,6 +2619,7 @@ dependencies = [
  "display-info",
  "eframe",
  "image",
+ "libc",
  "midir",
  "qrcode",
  "rcgen",

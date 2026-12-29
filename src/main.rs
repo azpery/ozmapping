@@ -20,6 +20,7 @@ mod isf;
 mod isf_gpu;
 mod isf_store;
 mod laser;
+mod lednet;
 mod leds;
 mod lfo;
 mod mask;

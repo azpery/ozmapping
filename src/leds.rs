@@ -2134,6 +2134,11 @@ pub struct GroupEffect {
     pub palette: Palette,
     /// Réglages de l'effet du groupe (vitesse, taille, couleurs, miroir) : les siens.
     pub tune: Tune,
+    /// Le groupe enchaîne des effets au hasard, sur les mesures (toutes les `chain_bars`).
+    pub chain: bool,
+    pub chain_bars: u32,
+    /// Scénario musical du groupe (s'il est allumé : ses effets à lui pour chaque moment).
+    pub show: crate::show::Show,
 }
 
 impl Default for GroupEffect {
@@ -2147,6 +2152,25 @@ impl Default for GroupEffect {
             output: None,
             palette: Palette::Auto,
             tune: Tune::default(),
+            chain: false,
+            chain_bars: 4,
+            show: crate::show::Show::default(),
+        }
+    }
+}
+
+impl GroupEffect {
+    /// Ce que le lecteur du groupe doit jouer : rien (un seul effet), un enchaînement au hasard
+    /// sur les mesures, ou le scénario musical du groupe.
+    pub fn program(&self) -> crate::show::Program<'_> {
+        if self.source != Source::Scenario {
+            crate::show::Program::Off
+        } else if self.show.on {
+            crate::show::Program::Show(&self.show)
+        } else if self.chain {
+            crate::show::Program::Random { bars: self.chain_bars.clamp(1, 64), fade: 1.0 }
+        } else {
+            crate::show::Program::Off
         }
     }
 }
@@ -4599,7 +4623,35 @@ pub fn hue(h: f32) -> [f32; 3] {
     [r * 255.0, g * 255.0, b * 255.0]
 }
 
-/// Couleur de chaque LED (même ordre que `leds`).
+/// Courbe des luminosités envoyées aux LEDs. Une LED à moitié de sa puissance paraît encore
+/// presque aussi vive qu'à fond : envoyé tel quel, un curseur de luminosité ne semblait rien
+/// faire jusqu'à ses derniers pour cent, puis tout s'éteignait d'un coup. Avec cette courbe,
+/// 50 % paraît deux fois moins lumineux que 100 %, comme sur l'écran.
+pub const DIM_GAMMA: f32 = 2.2;
+
+/// Part de puissance à envoyer pour qu'une luminosité `x` (0-1) paraisse telle à l'œil.
+pub fn dim_curve(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    if x >= 0.999 { 1.0 } else { x.powf(DIM_GAMMA) }
+}
+
+/// Ce que le simulateur montre de la luminosité générale : il baisse à peine, pour qu'on voie
+/// toujours l'effet qui part aux LEDs, et ne s'éteint qu'à zéro.
+pub fn sim_level(brightness: f32) -> f32 {
+    brightness.clamp(0.0, 1.0).powf(0.25)
+}
+
+/// Couleurs d'une image, dans l'ordre de `leds`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Rendered {
+    /// Ce qui part aux contrôleurs.
+    pub sent: Vec<[u8; 3]>,
+    /// Ce que montre le simulateur : le même effet, presque sans la luminosité générale.
+    pub shown: Vec<[u8; 3]>,
+}
+
+/// Couleur de chaque LED (même ordre que `leds`), telle qu'elle part aux contrôleurs.
+#[cfg(test)]
 pub fn colors(
     setup: &LedSetup,
     leds: &[Led],
@@ -4609,6 +4661,22 @@ pub fn colors(
     flash: Option<(usize, f32)>,
     music: Music,
 ) -> Vec<[u8; 3]> {
+    render(setup, leds, video, time, level, flash, music, &[]).sent
+}
+
+/// Couleurs de l'image. `group_cues` : la consigne du lecteur de chaque groupe qui a son propre
+/// enchaînement ou son propre scénario musical (identifiant du groupe, consigne).
+#[allow(clippy::too_many_arguments)]
+pub fn render(
+    setup: &LedSetup,
+    leds: &[Led],
+    video: &VideoIn,
+    time: f32,
+    level: f32,
+    flash: Option<(usize, f32)>,
+    music: Music,
+    group_cues: &[(u32, crate::show::Cue)],
+) -> Rendered {
     // Scénarios : rang du groupe de chaque élément.
     let (slots, n_groups) = scenario_slots(setup);
     let group_of: Vec<Option<usize>> = slots.into_iter().map(Some).collect();
@@ -4660,9 +4728,26 @@ pub fn colors(
         .iter()
         .map(|f| setup.groups.iter().find(|g| g.id == f.group).and_then(|g| g.effect.as_ref()))
         .collect();
-    leds.iter()
-        .map(|l| {
+    // Consigne à suivre par chaque élément : celle de son groupe s'il a son propre effet,
+    // sinon celle de l'effet général.
+    let cue_of: Vec<Option<crate::show::Cue>> = setup
+        .fixtures
+        .iter()
+        .enumerate()
+        .map(|(k, f)| match effect_of[k] {
+            Some(_) => group_cues.iter().find(|(id, _)| *id == f.group).map(|(_, c)| *c),
+            None => Some(cue),
+        })
+        .map(|c| c.filter(|c| c.on))
+        .collect();
+    // Luminosité générale : sa part de puissance pour les LEDs, à peine marquée au simulateur.
+    let (master_sent, master_shown) = (dim_curve(setup.brightness), sim_level(setup.brightness));
+    let mut out = Rendered { sent: Vec::with_capacity(leds.len()), shown: Vec::with_capacity(leds.len()) };
+    for l in leds {
+        {
             let fx = effect_of.get(l.fixture).copied().flatten();
+            // Luminosités propres à l'effet (fondus, consigne du scénario, jeux du drop).
+            let mut lit = 1.0f32;
             let source = fx.map_or(setup.source, |e| e.source);
             // Réglages de l'effet : ceux du groupe s'il a le sien, sinon ceux de l'effet général.
             let tn = fx.map_or(&sc.tune, |e| &e.tune);
@@ -4715,7 +4800,7 @@ pub fn colors(
                         if mir.x {
                             tun[1] = fold(tun[1]) * 0.5;
                         }
-                        if cue.on && fx.is_none() {
+                        if let Some(cue) = cue_of.get(l.fixture).copied().flatten() {
                             // Enchaînement calé sur la musique : l'effet du moment, fondu avec celui
                             // qu'il remplace ; paillettes de la montée, éclair du drop.
                             let own = |q: Palette| if q == Palette::Auto { p } else { q };
@@ -4727,9 +4812,13 @@ pub fn colors(
                             if cue.sparkle > 0.0 && hash01(id, (time * 30.0) as u32, 91) < cue.sparkle * 0.1 {
                                 c = [255.0; 3];
                             }
-                            c.map(|v| (v + (255.0 - v) * cue.flash) * cue.brightness)
+                            // Jeu de luminosité du drop : le long des groupes, ou du tunnel s'il n'y en a qu'un.
+                            let place = if n > 1 { g as f32 / (n - 1) as f32 } else { tun[0] };
+                            lit = cue.brightness * cue.dim.at(place, g % 2 == 1);
+                            c.map(|v| v + (255.0 - v) * cue.flash)
                         } else {
-                            scenario_color(tn, k, p, g, n, u, id, t_base * tn.speed, time, &music, spot, tun).map(|v| v * f)
+                            lit = f;
+                            scenario_color(tn, k, p, g, n, u, id, t_base * tn.speed, time, &music, spot, tun)
                         }
                     }
                     None => [0.0; 3],
@@ -4759,24 +4848,28 @@ pub fn colors(
             };
             // Couleurs décalées ou désaturées (pas le repérage, qui garde ses couleurs).
             let c = if tn.recolors() && source != Source::Identify { tn.recolor(c, time) } else { c };
+            let byte = |v: f32| v.round().clamp(0.0, 255.0) as u8;
             // Élément qui clignote (repérage) : blanc / noir, les autres éteints.
-            let c = match flash {
+            match flash {
                 Some((f, t)) => {
-                    if f == l.fixture && (t * 4.0).fract() < 0.5 {
-                        [200.0; 3]
-                    } else {
-                        [0.0; 3]
-                    }
+                    let c = if f == l.fixture && (t * 4.0).fract() < 0.5 { [200u8; 3] } else { [0u8; 3] };
+                    out.sent.push(c);
+                    out.shown.push(c);
                 }
                 None => {
                     // Son : un groupe qui a son effet peut ne pas y réagir.
                     let react = if fx.is_none_or(|e| e.sound) { sound } else { 1.0 };
-                    c.map(|v| v * setup.brightness * level * react * fx.map_or(1.0, |e| e.brightness))
+                    // Tout ce qui baisse la lumière passe par la courbe avant de partir aux LEDs :
+                    // un creux à 40 % y paraît alors à 40 %, comme au simulateur.
+                    let lit = (lit * level * react * fx.map_or(1.0, |e| e.brightness)).clamp(0.0, 1.0);
+                    let (sent, shown) = (dim_curve(lit) * master_sent, lit * master_shown);
+                    out.sent.push(c.map(|v| byte(v * sent)));
+                    out.shown.push(c.map(|v| byte(v * shown)));
                 }
-            };
-            c.map(|v| v.round().clamp(0.0, 255.0) as u8)
-        })
-        .collect()
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------- envoi DDP
@@ -4825,7 +4918,6 @@ struct Packet {
     protocol: Protocol,
     universe: u16,
     rgb: Vec<u8>,
-    seq: u8,
 }
 
 /// Envoi en arrière-plan : la résolution des noms et l'UDP ne bloquent jamais l'interface.
@@ -4833,7 +4925,6 @@ pub struct Sender {
     tx: SyncSender<Packet>,
     /// Dernier état de chaque contrôleur (adresse) : Ok(heure du dernier envoi) ou erreur.
     pub status: Arc<Mutex<HashMap<String, Result<Instant, String>>>>,
-    seq: u8,
 }
 
 impl Default for Sender {
@@ -4849,19 +4940,12 @@ impl Sender {
         let status = Arc::new(Mutex::new(HashMap::new()));
         let st = status.clone();
         std::thread::spawn(move || send_loop(rx, st));
-        Self { tx, status, seq: 0 }
+        Self { tx, status }
     }
 
     /// Envoie une image (RGB) à un contrôleur ; perdue si l'envoi a du retard.
     pub fn send(&mut self, c: &Controller, rgb: Vec<u8>) {
-        self.seq = self.seq.wrapping_add(1);
-        let _ = self.tx.try_send(Packet {
-            host: c.host.trim().to_owned(),
-            protocol: c.protocol,
-            universe: c.universe,
-            rgb,
-            seq: self.seq,
-        });
+        let _ = self.tx.try_send(Packet { host: c.host.trim().to_owned(), protocol: c.protocol, universe: c.universe, rgb });
     }
 }
 
@@ -4884,10 +4968,17 @@ fn send_loop(rx: Receiver<Packet>, status: Arc<Mutex<HashMap<String, Result<Inst
     // Les noms se résolvent à part (un « .local » ou un contrôleur éteint peut prendre des
     // secondes) : les autres contrôleurs continuent de recevoir pendant ce temps.
     let addrs: Arc<Mutex<HashMap<String, Resolved>>> = Arc::new(Mutex::new(HashMap::new()));
+    // Numéro de l'image, compté pour chaque contrôleur : un contrôleur écarte les images dont le
+    // numéro lui semble en retard, et un compteur commun à tous lui faisait voir des trous
+    // (assez grands, à onze contrôleurs ou plus, pour qu'il jette des images).
+    let mut counts: HashMap<String, u32> = HashMap::new();
     for p in rx {
         if p.host.is_empty() || p.rgb.is_empty() {
             continue;
         }
+        let count = counts.entry(p.host.clone()).or_insert(0);
+        *count = count.wrapping_add(1);
+        let count = *count;
         let entry = addrs.lock().unwrap().get(&p.host).copied();
         let addr = match entry {
             Some(r) if r.addr.is_some() => r.addr,
@@ -4911,8 +5002,8 @@ fn send_loop(rx: Receiver<Packet>, status: Arc<Mutex<HashMap<String, Result<Inst
             addr.set_port(p.protocol.port());
         }
         let packets = match p.protocol {
-            Protocol::Ddp => ddp_packets(&p.rgb, p.seq % 15 + 1),
-            proto => universe_packets(&p.rgb, proto, p.universe, p.seq),
+            Protocol::Ddp => ddp_packets(&p.rgb, (count % 15 + 1) as u8),
+            proto => universe_packets(&p.rgb, proto, p.universe, (count % 256) as u8),
         };
         let mut res = Ok(Instant::now());
         for pkt in packets {
@@ -6031,6 +6122,39 @@ mod tests {
         assert_eq!(&buf[..n], &[0x41, 1, 0x0B, 1, 0, 0, 0, 0, 0, 6, 1, 2, 3, 4, 5, 6]);
     }
 
+    /// Chaque contrôleur voit ses images numérotées à la suite, quel que soit le nombre des autres.
+    #[test]
+    fn each_controller_gets_its_own_frame_numbers() {
+        let listen = || {
+            let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+            rx.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+            let host = format!("127.0.0.1:{}", rx.local_addr().unwrap().port());
+            (rx, Controller { host, ..Controller::default() })
+        };
+        let (a, b, c) = (listen(), listen(), listen());
+        let mut tx = Sender::new();
+        let mut seen: [Vec<u8>; 3] = Default::default();
+        let mut buf = [0u8; 64];
+        for _ in 0..40 {
+            // Le troisième ne reçoit qu'une image sur deux : les numéros des autres ne sautent pas pour autant.
+            for (k, (rx, ctrl)) in [&a, &b, &c].into_iter().enumerate() {
+                if k == 2 && seen[0].len() % 2 == 1 {
+                    continue;
+                }
+                tx.send(ctrl, vec![9, 9, 9]);
+                if let Ok(n) = rx.recv(&mut buf)
+                    && n > 1
+                {
+                    seen[k].push(buf[1]);
+                }
+            }
+        }
+        for list in &seen {
+            assert!(list.len() >= 10, "{list:?}");
+            assert!(list.windows(2).all(|w| w[1] == w[0] % 15 + 1), "numéros qui sautent : {list:?}");
+        }
+    }
+
     #[test]
     fn screen_maps_its_corners() {
         let s = Surface { pos: [1.0, 0.5, 4.0], rot: [30.0, 0.0, 0.0], ..Surface::default() };
@@ -6153,6 +6277,126 @@ mod tests {
         s.groups[1].effect = Some(GroupEffect { source: Source::VideoAverage, output: Some(1), ..GroupEffect::default() });
         let c = colors(&s, &leds, &v, 0.0, 1.0, None, Music::default());
         assert_eq!(c[30], [200, 100, 0]);
+    }
+
+    /// La luminosité générale : une courbe pour les LEDs (50 % doit paraître deux fois moins
+    /// lumineux, pas presque autant), et un simulateur qui reste lisible.
+    #[test]
+    fn brightness_is_perceptual_on_the_leds_and_barely_dims_the_simulator() {
+        let mut s = LedSetup::default();
+        s.fixtures.push(Fixture { count: 4, ..Fixture::new(FixtureKind::Column, 1, "C".into()) });
+        s.source = Source::Solid;
+        s.test_color = [255, 128, 40];
+        let leds = s.leds();
+        let at = |s: &LedSetup, level: f32| render(s, &leds, &VideoIn::default(), 0.0, level, None, Music::default(), &[]);
+        // À fond : la couleur telle quelle, des deux côtés.
+        let full = at(&s, 1.0);
+        assert_eq!((full.sent[0], full.shown[0]), ([255, 128, 40], [255, 128, 40]));
+        // À 50 % : un peu plus d'un cinquième de la puissance part aux LEDs ; le simulateur baisse à peine.
+        s.brightness = 0.5;
+        let half = at(&s, 1.0);
+        assert_eq!(half.sent[0], [55, 28, 9]);
+        assert!(half.shown[0][0] > 200 && half.shown[0][0] < 230, "{:?}", half.shown[0]);
+        // La descente est régulière à l'œil : chaque cran de 10 % retire une part comparable de
+        // ce qu'on perçoit (racine 2,2 de la puissance), au lieu de tout garder pour la fin.
+        let seen: Vec<f32> = (0..=10)
+            .map(|k| {
+                s.brightness = k as f32 / 10.0;
+                (f32::from(at(&s, 1.0).sent[0][0]) / 255.0).powf(1.0 / DIM_GAMMA)
+            })
+            .collect();
+        assert!(seen.windows(2).all(|w| (w[1] - w[0] - 0.1).abs() < 0.03), "{seen:?}");
+        // À zéro, tout est éteint, simulateur compris ; à 10 %, il montre encore plus de la moitié.
+        s.brightness = 0.0;
+        assert_eq!((at(&s, 1.0).sent[0], at(&s, 1.0).shown[0]), ([0; 3], [0; 3]));
+        s.brightness = 0.1;
+        assert!(at(&s, 1.0).shown[0][0] > 128 && at(&s, 1.0).sent[0][0] < 4);
+        // Le blackout, lui, se voit au simulateur comme sur les LEDs.
+        s.brightness = 1.0;
+        let dark = at(&s, 0.5);
+        assert_eq!((dark.sent[0], dark.shown[0]), ([55, 28, 9], [128, 64, 20]));
+        // Luminosité d'un groupe : même courbe vers les LEDs, telle quelle au simulateur.
+        s.groups.push(LedGroup { id: 1, name: "G".into(), effect: Some(GroupEffect { source: Source::Solid, color: [200, 200, 200], brightness: 0.5, ..GroupEffect::default() }) });
+        s.fixtures[0].group = 1;
+        let g = at(&s, 1.0);
+        assert_eq!((g.sent[0], g.shown[0]), ([44, 44, 44], [100, 100, 100]));
+    }
+
+    /// Chaque groupe peut jouer son propre scénario musical : sa consigne, ses réglages.
+    #[test]
+    fn groups_follow_their_own_cue() {
+        use crate::show::{Cue, DimKind, Dimmer};
+        let mut s = LedSetup::default();
+        for (id, group) in [(1, 1), (2, 1), (3, 2), (4, 0)] {
+            s.fixtures.push(Fixture { group, count: 6, ..Fixture::new(FixtureKind::Column, id, format!("C{id}")) });
+        }
+        s.source = Source::Scenario;
+        s.scenario.kind = ScenarioKind::Rainbow;
+        s.scenario.sync = false;
+        let own = GroupEffect { source: Source::Scenario, scenario: ScenarioKind::Wave, ..GroupEffect::default() };
+        s.groups.push(LedGroup { id: 1, name: "Arches".into(), effect: Some(own.clone()) });
+        s.groups.push(LedGroup { id: 2, name: "Bar".into(), effect: Some(own) });
+        let leds = s.leds();
+        let cue = |kind| Cue { on: true, kind, prev: kind, mix: 1.0, brightness: 1.0, t: 3.3, ..Cue::default() };
+        let play = |s: &LedSetup, main: Cue, groups: &[(u32, Cue)]| render(s, &leds, &VideoIn::default(), 1.3, 1.0, None, Music { cue: main, ..Music::default() }, groups).sent;
+        let alone = |kind| {
+            let mut one = s.clone();
+            one.groups.iter_mut().for_each(|g| g.effect.as_mut().unwrap().scenario = kind);
+            one.scenario.kind = kind;
+            play(&one, Cue::default(), &[])
+        };
+        // Sans consigne : chacun son effet fixe.
+        let fixed = play(&s, Cue::default(), &[]);
+        // Le groupe 1 reçoit une consigne (plasma, au temps 3,3), pas le groupe 2 ni l'effet général.
+        let with = play(&s, Cue::default(), &[(1, cue(ScenarioKind::Plasma))]);
+        assert_ne!(with[..12], fixed[..12]);
+        assert_eq!(with[12..], fixed[12..]);
+        // La consigne générale ne touche que les LEDs sans effet de groupe (la quatrième colonne).
+        let main = play(&s, cue(ScenarioKind::Plasma), &[]);
+        assert_eq!(main[..18], fixed[..18]);
+        assert_ne!(main[18..], fixed[18..]);
+        // Deux groupes, deux consignes différentes en même temps.
+        let both = play(&s, Cue::default(), &[(1, cue(ScenarioKind::Plasma)), (2, cue(ScenarioKind::Gradient))]);
+        assert_eq!(both[..12], with[..12]);
+        assert_ne!(both[12..18], fixed[12..18]);
+        assert_ne!(both[12..18], alone(ScenarioKind::Plasma)[12..18]);
+        // Une consigne éteinte (lecteur arrêté) laisse l'effet fixe du groupe.
+        assert_eq!(play(&s, Cue::default(), &[(1, Cue::default())]), fixed);
+        // Jeu de luminosité du drop, en alternance : une des deux colonnes du groupe est dans le
+        // noir, l'autre allumée, et les autres groupes n'en savent rien.
+        let split = Cue { dim: Dimmer { kind: DimKind::Split, depth: 1.0, beat: 0.5, flip: false }, ..cue(ScenarioKind::Plasma) };
+        let dimmed = play(&s, Cue::default(), &[(1, split)]);
+        let dark = |leds: &[[u8; 3]]| leds.iter().all(|c| *c == [0, 0, 0]);
+        assert!(dark(&dimmed[..6]) != dark(&dimmed[6..12]), "{:?}", &dimmed[..12]);
+        assert_eq!(dimmed[12..], fixed[12..]);
+        // Luminosité de la consigne (le calme à 30 %) : sur la courbe, comme le reste.
+        let low = play(&s, Cue::default(), &[(1, Cue { brightness: 0.3, ..cue(ScenarioKind::Plasma) })]);
+        let (a, b) = (u32::from(*with[0].iter().max().unwrap()), u32::from(*low[0].iter().max().unwrap()));
+        assert!(a > 60 && (b as f32 / a as f32 - 0.3f32.powf(DIM_GAMMA)).abs() < 0.02, "{a} → {b}");
+    }
+
+    #[test]
+    fn group_programs_and_old_projects() {
+        use crate::show::Program;
+        let mut e = GroupEffect { source: Source::Scenario, ..GroupEffect::default() };
+        assert!(matches!(e.program(), Program::Off));
+        e.chain = true;
+        e.chain_bars = 0;
+        assert!(matches!(e.program(), Program::Random { bars: 1, .. }));
+        e.show.on = true;
+        assert!(matches!(e.program(), Program::Show(_)));
+        // Un groupe qui suit la vidéo ne lance pas de lecteur, même avec un scénario réglé.
+        e.source = Source::Video;
+        assert!(matches!(e.program(), Program::Off));
+        // Projet d'avant : le groupe garde son effet, sans enchaînement.
+        let old: LedGroup = ron::from_str("(id:3,name:\"Bar\",effect:Some((source:Scenario,scenario:Fire,brightness:0.5)))").unwrap();
+        let fx = old.effect.unwrap();
+        assert!(fx.scenario == ScenarioKind::Fire && !fx.chain && !fx.show.on && fx.chain_bars == 4);
+        // Et un groupe avec son scénario musical se relit tel quel.
+        let mut g = LedGroup { id: 1, name: "Arches".into(), effect: Some(GroupEffect { source: Source::Scenario, show: crate::show::Preset::Tunnel.show(), ..GroupEffect::default() }) };
+        g.effect.as_mut().unwrap().show.dim = 0.4;
+        let text = ron::to_string(&g).unwrap();
+        assert_eq!(ron::from_str::<LedGroup>(&text).unwrap(), g, "{text}");
     }
 
     #[test]
