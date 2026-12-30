@@ -39,6 +39,11 @@ pub struct NetSettings {
     pub room: String,
     /// Adresses ajoutées à la main (réseau qui bloque la diffusion), « ip » ou « ip:port ».
     pub manual: Vec<String>,
+    /// Ce que cette machine fait quand plusieurs travaillent ensemble.
+    pub role: Role,
+    /// Moment où elle a pris le rôle de pilote (0 : jamais) : entre deux pilotes, le choix le
+    /// plus récent l'emporte.
+    pub claim: u64,
 }
 
 impl Default for NetSettings {
@@ -48,8 +53,54 @@ impl Default for NetSettings {
             name: sysinfo::System::host_name().unwrap_or_else(|| "OZ Mapping".into()),
             room: "OZ".into(),
             manual: Vec::new(),
+            role: Role::Auto,
+            claim: 0,
         }
     }
+}
+
+/// Rôle d'une machine dans la salle. Une seule pilote : elle seule envoie aux LEDs et en DMX par
+/// le réseau (deux machines qui envoient en même temps font scintiller l'installation), et les
+/// automatismes tournent sur elle. Les autres sont ses miroirs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Role {
+    /// Pilote s'il n'y a pas de pilote choisi : la plus ancienne des machines en automatique.
+    #[default]
+    Auto,
+    /// Pilote choisi.
+    Pilot,
+    /// Miroir : n'envoie jamais rien, même seule.
+    Mirror,
+}
+
+impl Role {
+    pub const ALL: [Role; 3] = [Role::Auto, Role::Pilot, Role::Mirror];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Role::Auto => "Automatique",
+            Role::Pilot => "Pilote",
+            Role::Mirror => "Miroir",
+        }
+    }
+}
+
+/// Une machine de la salle, pour désigner le pilote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seat {
+    pub id: u64,
+    /// Heure de son arrivée.
+    pub since: u64,
+    pub role: Role,
+    pub claim: u64,
+}
+
+/// La machine qui pilote parmi celles de la salle (celle-ci comprise) : le pilote choisi le plus
+/// récemment ; sans pilote choisi, la plus ancienne des machines en automatique ; aucune si
+/// toutes sont en miroir. Toutes les machines font le même calcul et tombent d'accord.
+pub fn pilot_of(seats: &[Seat]) -> Option<u64> {
+    let chosen = seats.iter().filter(|s| s.role == Role::Pilot).max_by_key(|s| (s.claim, s.id));
+    chosen.or_else(|| seats.iter().filter(|s| s.role == Role::Auto).min_by_key(|s| (s.since, s.id))).map(|s| s.id)
 }
 
 /// Version d'un morceau du projet : (horloge, machine). La plus grande gagne.
@@ -74,6 +125,16 @@ pub struct Live {
     /// Blackout, écran blanc, sans effets, mire.
     pub flags: [bool; 4],
     pub flags_ver: Ver,
+    /// Rôle de la machine qui envoie ce message, et le moment où elle a pris celui de pilote.
+    /// (Absents chez une version d'avant : automatique.)
+    #[serde(default)]
+    pub role: Role,
+    #[serde(default)]
+    pub claim: u64,
+    /// Ses envois en direct, aux LEDs et en DMX : ses miroirs les reprennent, pour continuer
+    /// sans coupure s'ils prennent sa place. (Absent chez une version d'avant : inconnu.)
+    #[serde(default)]
+    pub sends: Option<[bool; 2]>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -152,7 +213,7 @@ pub struct Net {
     pub events: mpsc::Receiver<Event>,
 }
 
-fn now_ms() -> u64 {
+pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
@@ -646,6 +707,40 @@ pub fn local_ips() -> Vec<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_machine_pilots_and_all_agree() {
+        let seat = |id, since, role, claim| Seat { id, since, role, claim };
+        // Rien de choisi : la plus ancienne, comme avant (et la même vue des deux côtés).
+        let room = [seat(7, 200, Role::Auto, 0), seat(3, 100, Role::Auto, 0)];
+        assert_eq!(pilot_of(&room), Some(3));
+        assert_eq!(pilot_of(&[room[1], room[0]]), Some(3));
+        // Un pilote choisi l'emporte sur l'ancienneté.
+        assert_eq!(pilot_of(&[seat(7, 200, Role::Pilot, 50), seat(3, 100, Role::Auto, 0)]), Some(7));
+        // Deux pilotes choisis : le choix le plus récent ; au même instant, le même des deux côtés.
+        assert_eq!(pilot_of(&[seat(7, 200, Role::Pilot, 50), seat(3, 100, Role::Pilot, 80)]), Some(3));
+        assert_eq!(pilot_of(&[seat(7, 200, Role::Pilot, 50), seat(3, 100, Role::Pilot, 50)]), Some(7));
+        // Un miroir ne pilote jamais : seul, ou quand le pilote est parti.
+        assert_eq!(pilot_of(&[seat(3, 100, Role::Mirror, 0)]), None);
+        assert_eq!(pilot_of(&[seat(3, 100, Role::Mirror, 0), seat(7, 200, Role::Auto, 0)]), Some(7));
+        assert_eq!(pilot_of(&[]), None);
+    }
+
+    #[test]
+    fn roles_travel_and_older_versions_are_understood() {
+        let live = Live { role: Role::Pilot, claim: 42, sends: Some([true, false]), ..Live::default() };
+        let Msg::Live(back) = serde_json::from_slice::<Msg>(&encode(&Msg::Live(live.clone()))[4..]).unwrap() else { panic!() };
+        assert_eq!(back, live);
+        // Message d'une version d'avant : pas de rôle (automatique), envois inconnus.
+        let old: Msg = serde_json::from_str(r#"{"t":"Live","layers":[],"flags":[false,false,false,false],"flags_ver":[0,0]}"#).unwrap();
+        let Msg::Live(old) = old else { panic!() };
+        assert!(old.role == Role::Auto && old.claim == 0 && old.sends.is_none());
+        // Réglages d'avant : automatique.
+        let s: NetSettings = ron::from_str("(enabled:true,name:\"a\",room:\"OZ\",manual:[])").unwrap();
+        assert!(s.role == Role::Auto && s.claim == 0);
+        let s = NetSettings { role: Role::Mirror, ..NetSettings::default() };
+        assert_eq!(ron::from_str::<NetSettings>(&ron::to_string(&s).unwrap()).unwrap(), s);
+    }
     use serde_json::json;
 
     #[test]
@@ -699,7 +794,7 @@ mod tests {
     /// Deux liaisons sur la même machine se trouvent et échangent un message.
     #[test]
     fn two_peers_link_up() {
-        let settings = NetSettings { enabled: true, name: "a".into(), room: format!("test-{}", now_ms()), manual: vec![] };
+        let settings = NetSettings { enabled: true, name: "a".into(), room: format!("test-{}", now_ms()), manual: vec![], ..NetSettings::default() };
         let a = Net::start(&settings, || {}).unwrap();
         let b = Net::start(&NetSettings { name: "b".into(), ..settings.clone() }, || {}).unwrap();
         // Sans compter sur la diffusion (machines de test parfois sans réseau) : adresse directe.
@@ -733,7 +828,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let src = dir.join("clip.mp4");
         std::fs::write(&src, vec![7u8; 3 << 20]).unwrap();
-        let settings = NetSettings { enabled: true, name: "a".into(), room: format!("copie-{}", now_ms()), manual: vec![] };
+        let settings = NetSettings { enabled: true, name: "a".into(), room: format!("copie-{}", now_ms()), manual: vec![], ..NetSettings::default() };
         let a = Net::start(&settings, || {}).unwrap();
         let b = Net::start(&NetSettings { name: "b".into(), ..settings.clone() }, || {}).unwrap();
         a.set_files(HashMap::from([("/autre/clip.mp4".to_string(), src.clone())]));

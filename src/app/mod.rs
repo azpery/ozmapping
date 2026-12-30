@@ -468,6 +468,11 @@ impl OzApp {
             app.right_tab = RightTab::Leds;
             app.sub_tab[RightTab::Leds as usize] = n.min(RightTab::Leds.sections().len() - 1);
         }
+        // OZ_DMX_TAB=n : ouvre l'onglet DMX sur sa section n (essais de l'interface).
+        if let Some(n) = std::env::var("OZ_DMX_TAB").ok().and_then(|v| v.parse::<usize>().ok()) {
+            app.right_tab = RightTab::Dmx;
+            app.sub_tab[RightTab::Dmx as usize] = n.min(RightTab::Dmx.sections().len() - 1);
+        }
         // OZ_VISUALS_TAB=n : ouvre l'onglet Visuels sur sa section n (essais de l'interface).
         if let Some(n) = std::env::var("OZ_VISUALS_TAB").ok().and_then(|v| v.parse::<usize>().ok()) {
             app.right_tab = RightTab::Visuals;

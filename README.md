@@ -241,7 +241,7 @@ Onglet LEDs : bandeaux LED branchés sur des ESP32 avec [WLED](https://kno.wled.
 Onglet DMX : lasers, derbys, machines à bulles et à fumée, projecteurs RGB ou appareils quelconques, posés dans la scène 3D comme les autres objets. Le simulateur montre leurs faisceaux, la fumée et les bulles.
 
 - Chaque appareil a son univers, son adresse et ses canaux (profils de départ à adapter selon la notice : nom, rôle et valeur de chaque canal), un interrupteur, un bouton « Fumée ! » / « Bulles ! » / « Flash ! » à fond tant qu'on appuie, et « Sur les temps » (le laser change de motif, le projecteur flashe).
-- **Envoi** (DMX › Sortie) : Art-Net, sACN (E1.31) ou interface USB Enttec DMX USB Pro, avec son propre interrupteur.
+- **Envoi** (DMX › Sortie) : Art-Net, sACN (E1.31) ou interface USB Enttec DMX USB Pro, avec son propre interrupteur. « Détecter » règle la sortie tout seul : l'interface USB branchée sur la machine si elle existe, sinon le boîtier Art-Net trouvé sur le réseau (plusieurs : la liste, avec « Utiliser »). Le port de l'interface USB est en « Automatique » : il est retrouvé sur chaque machine (son nom change d'un ordinateur à l'autre), et recherché de nouveau si on la rebranche. Un boîtier sACN ne se détecte pas.
 
 ## Laser
 
@@ -285,8 +285,9 @@ Bouton **Réseau** de la barre du haut : plusieurs OZ Mapping du même réseau l
 - Une machine qui arrive reprend le projet de celles qui sont déjà là.
 - Tout le monde peut modifier : si deux machines changent la même chose au même moment, toutes gardent la même version.
 - Une vidéo ou une photo absente d'une machine y est copiée automatiquement (dans le dossier de cache d'OZ Mapping, réutilisé ensuite). Seuls les médias du projet peuvent être demandés.
-- Les automatismes (AUTO, mix auto, enchaînement du tableau, visuels qui changent seuls) tournent sur la machine arrivée la première, la **référence** ; les autres la suivent.
-- Restent propres à chaque machine : l'écran de chaque sortie, le contrôleur MIDI, l'entrée audio, et les envois aux WLED, en DMX et aux lasers (à activer sur une seule machine).
+- **Une seule machine pilote**, les autres sont ses **miroirs**. Le pilote est le seul à envoyer aux LEDs (WLED, PixLite) et en DMX par le réseau (Art-Net, sACN), et les automatismes (AUTO, mix auto, enchaînement du tableau, visuels qui changent seuls) tournent sur lui. Deux machines qui envoient en même temps aux mêmes contrôleurs les font scintiller : un miroir n'envoie rien, son onglet LEDs affiche « MIROIR · « nom » envoie aux LEDs ».
+- Le rôle de chaque machine se choisit dans le menu Réseau : **Automatique** (pilote s'il n'y a pas de pilote choisi : la machine arrivée la première ; elle prend le relais si le pilote s'en va), **Pilote** (le choix le plus récent l'emporte, l'ancien pilote repasse en automatique) ou **Miroir** (n'envoie jamais rien, même seule). « Piloter d'ici », dans l'onglet LEDs d'un miroir, fait la même chose en un clic. Un miroir reprend l'état « envoi actif ou coupé » du pilote : s'il prend sa place, les LEDs continuent sans coupure. Une machine qui arrive attend 2,5 s d'avoir trouvé les autres avant d'envoyer.
+- Restent propres à chaque machine : l'écran de chaque sortie, le contrôleur MIDI, l'entrée audio, l'interface DMX en USB (elle envoie depuis la machine où elle est branchée) et les lasers (à armer sur une seule machine).
 
 ## Enregistrer, projet, annuler, crash
 

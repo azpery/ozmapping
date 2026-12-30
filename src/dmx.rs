@@ -293,7 +293,8 @@ pub struct Output {
     pub protocol: Protocol,
     /// Adresse du boîtier réseau (vide : diffusion à tout le réseau / multicast sACN).
     pub host: String,
-    /// Port série de l'interface USB.
+    /// Port série de l'interface USB (vide : trouvé tout seul, sur chaque machine — le nom du
+    /// port n'est pas le même d'un ordinateur à l'autre).
     pub serial: String,
     pub fps: u32,
 }
@@ -379,9 +380,70 @@ pub fn enttec_packet(data: &[u8; 512]) -> Vec<u8> {
     p
 }
 
-/// Ports série disponibles (pour l'interface USB).
-pub fn serial_ports() -> Vec<String> {
-    serialport::available_ports().map(|v| v.into_iter().map(|p| p.port_name).collect()).unwrap_or_default()
+/// Port série de l'ordinateur, avec ce que l'USB en dit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PortInfo {
+    pub name: String,
+    /// Fabricant et produit USB (0 : pas un port USB).
+    pub vid: u16,
+    pub pid: u16,
+    pub maker: String,
+    pub product: String,
+}
+
+impl PortInfo {
+    /// À quel point ce port ressemble à une interface DMX USB Pro (0 : pas du tout).
+    /// L'Enttec et ses compatibles (DMXking…) sont bâtis sur une puce série FTDI.
+    pub fn dmx_score(&self) -> u8 {
+        let said = format!("{} {}", self.maker, self.product).to_lowercase();
+        if ["dmx", "enttec"].iter().any(|w| said.contains(w)) {
+            3
+        } else if self.vid == 0x0403 && self.pid == 0x6001 {
+            2
+        } else if self.vid == 0x0403 {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// « COM3 — DMX USB PRO », pour les listes.
+    pub fn label(&self) -> String {
+        let what = if !self.product.is_empty() { self.product.as_str() } else { self.maker.as_str() };
+        if what.is_empty() { self.name.clone() } else { format!("{} — {what}", self.name) }
+    }
+}
+
+/// Ports série de cet ordinateur.
+pub fn ports() -> Vec<PortInfo> {
+    let mut out: Vec<PortInfo> = serialport::available_ports()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| match p.port_type {
+            serialport::SerialPortType::UsbPort(u) => PortInfo {
+                name: p.port_name,
+                vid: u.vid,
+                pid: u.pid,
+                maker: u.manufacturer.unwrap_or_default(),
+                product: u.product.unwrap_or_default(),
+            },
+            _ => PortInfo { name: p.port_name, ..PortInfo::default() },
+        })
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// L'interface DMX USB parmi `ports` : celle qui y ressemble le plus. `None` : aucune.
+/// (macOS montre chaque port deux fois, « cu. » et « tty. » : le premier est celui qui sert
+/// à envoyer.)
+pub fn detect(ports: &[PortInfo]) -> Option<&PortInfo> {
+    let rank = |p: &PortInfo| (p.dmx_score(), !p.name.contains("/tty."));
+    // À égalité, le premier dans l'ordre des noms (le choix ne change pas d'une fois à l'autre).
+    ports.iter().filter(|p| p.dmx_score() > 0).fold(None, |best: Option<&PortInfo>, p| match best {
+        Some(b) if rank(b) >= rank(p) => Some(b),
+        _ => Some(p),
+    })
 }
 
 struct Frame {
@@ -417,7 +479,10 @@ fn send_loop(rx: Receiver<Frame>, status: Arc<Mutex<Option<Result<Instant, Strin
         let _ = s.set_broadcast(true);
     }
     let mut seq: u8 = 0;
-    let mut serial: Option<(String, Box<dyn serialport::SerialPort>)> = None;
+    // Port ouvert : son nom, et s'il a été trouvé tout seul.
+    let mut serial: Option<(String, Box<dyn serialport::SerialPort>, bool)> = None;
+    // Dernière recherche de l'interface (pas à chaque image), et ce qu'elle a donné.
+    let mut searched: Option<(Instant, String)> = None;
     let mut addrs: HashMap<String, Option<SocketAddr>> = HashMap::new();
     let cid: [u8; 16] = *b"OZ-Mapping-sACN!";
     for frame in rx {
@@ -448,22 +513,47 @@ fn send_loop(rx: Receiver<Frame>, status: Arc<Mutex<Option<Result<Instant, Strin
                     }
                 }
                 Protocol::EnttecPro => {
-                    let name = frame.out.serial.trim().to_owned();
-                    if name.is_empty() {
-                        return Err("choisissez le port de l'interface USB".into());
+                    let wanted = frame.out.serial.trim().to_owned();
+                    let auto = wanted.is_empty();
+                    // Le choix a changé : on referme.
+                    if serial.as_ref().is_some_and(|s| s.2 != auto || (!auto && s.0 != wanted)) {
+                        serial = None;
                     }
-                    if serial.as_ref().is_none_or(|s| s.0 != name) {
-                        let port = serialport::new(&name, 57_600)
-                            .timeout(Duration::from_millis(100))
-                            .open()
-                            .map_err(|e| format!("{name} : {e}"))?;
-                        serial = Some((name.clone(), port));
+                    if serial.is_none() {
+                        let name = if auto {
+                            // Interface trouvée toute seule ; absente, on la recherche toutes
+                            // les deux secondes (elle vient peut-être d'être branchée).
+                            if let Some((at, said)) = &searched
+                                && at.elapsed() < Duration::from_secs(2)
+                            {
+                                return Err(said.clone());
+                            }
+                            match detect(&ports()) {
+                                Some(p) => p.name.clone(),
+                                None => {
+                                    let said = "aucune interface DMX USB sur cette machine".to_owned();
+                                    searched = Some((Instant::now(), said.clone()));
+                                    return Err(said);
+                                }
+                            }
+                        } else {
+                            wanted
+                        };
+                        match serialport::new(&name, 57_600).timeout(Duration::from_millis(100)).open() {
+                            Ok(port) => serial = Some((name, port, auto)),
+                            Err(e) => {
+                                let said = format!("{name} : {e}");
+                                searched = Some((Instant::now(), said.clone()));
+                                return Err(said);
+                            }
+                        }
                     }
                     let data = frame.universes.iter().find(|u| u.0 == 0).map_or([0u8; 512], |u| u.1);
-                    let port = &mut serial.as_mut().unwrap().1;
+                    let (name, port, _) = serial.as_mut().unwrap();
                     if let Err(e) = port.write_all(&enttec_packet(&data)) {
+                        let said = format!("{name} : {e}");
                         serial = None;
-                        return Err(format!("{name} : {e}"));
+                        return Err(said);
                     }
                 }
             }
@@ -476,6 +566,30 @@ fn send_loop(rx: Receiver<Frame>, status: Arc<Mutex<Option<Result<Instant, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_usb_interface_is_found_on_its_own() {
+        let port = |name: &str, vid, pid, maker: &str, product: &str| PortInfo { name: name.into(), vid, pid, maker: maker.into(), product: product.into() };
+        // Windows : l'Enttec parmi d'autres ports.
+        let win = [port("COM1", 0, 0, "", ""), port("COM7", 0x2341, 0x0043, "Arduino", "Uno"), port("COM3", 0x0403, 0x6001, "FTDI", "DMX USB PRO")];
+        assert_eq!(detect(&win).unwrap().name, "COM3");
+        assert_eq!(detect(&win).unwrap().label(), "COM3 — DMX USB PRO");
+        // macOS : deux noms pour le même port, celui qui sert à envoyer ; le Bluetooth ignoré.
+        let mac = [
+            port("/dev/cu.Bluetooth-Incoming-Port", 0, 0, "", ""),
+            port("/dev/cu.usbserial-EN123456", 0x0403, 0x6001, "ENTTEC", "DMX USB PRO"),
+            port("/dev/tty.usbserial-EN123456", 0x0403, 0x6001, "ENTTEC", "DMX USB PRO"),
+        ];
+        assert_eq!(detect(&mac).unwrap().name, "/dev/cu.usbserial-EN123456");
+        // Une interface qui dit son nom passe devant une puce série quelconque.
+        let two = [port("COM4", 0x0403, 0x6001, "FTDI", "FT232R USB UART"), port("COM9", 0x0403, 0x6015, "DMXking.com", "ultraDMX Micro")];
+        assert_eq!(detect(&two).unwrap().name, "COM9");
+        // Puce FTDI sans nom parlant : retenue faute de mieux ; rien d'USB qui y ressemble : aucune.
+        assert_eq!(detect(&two[..1]).unwrap().name, "COM4");
+        assert!(detect(&win[..2]).is_none() && detect(&[]).is_none());
+        // La liste des ports de cette machine se lit sans erreur.
+        let _ = ports();
+    }
 
     #[test]
     fn packets_have_the_right_shape() {

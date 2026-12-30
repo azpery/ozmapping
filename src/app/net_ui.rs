@@ -19,6 +19,9 @@ const FLUSH_SECS: f32 = 0.06;
 const LIVE_SECS: f32 = 0.2;
 /// Décalage de lecture toléré avant de recaler une vidéo sur celle de la machine qui la pilote.
 const DRIFT_SECS: f64 = 0.35;
+/// Une machine qui arrive n'envoie rien aux LEDs avant d'avoir eu le temps de trouver les autres
+/// (elle se croirait seule, donc pilote, et l'installation scintillerait à chaque arrivée).
+const ARRIVAL_MS: u64 = 2500;
 
 #[derive(Default)]
 struct Track {
@@ -57,6 +60,14 @@ pub(super) struct NetRuntime {
     manual_input: String,
     /// Message d'information (machine liée, partie…), affiché quelques secondes.
     notice: Option<(String, Instant)>,
+    /// Ce que chaque autre machine a annoncé : son rôle, le moment où elle a pris celui de
+    /// pilote, ses envois en direct (LEDs, DMX).
+    roles: HashMap<u64, (net::Role, u64, Option<[bool; 2]>)>,
+    /// Prise de pilotage la plus récente vue dans la salle.
+    claim_seen: u64,
+    /// La machine qui pilote (calculé à chaque image), et son nom si c'est une autre.
+    pilot: Option<u64>,
+    pilot_name: String,
 }
 
 impl NetRuntime {
@@ -88,17 +99,109 @@ impl NetRuntime {
     }
 }
 
+/// OZ_NET_TAKE=<secondes> : cette machine prend le pilotage après ce délai (essais du passage
+/// de main entre deux copies, sans cliquer).
+fn test_take_due(clock: f64) -> bool {
+    static AT: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let at = *AT.get_or_init(|| std::env::var("OZ_NET_TAKE").ok().and_then(|v| v.parse().ok()));
+    at.is_some_and(|at| clock >= at) && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl OzApp {
     pub(super) fn net_notice(&self) -> Option<&str> {
         self.net.notice.as_ref().filter(|(_, t)| t.elapsed().as_secs_f32() < 5.0).map(|(s, _)| s.as_str())
     }
 
     /// Cette machine suit une autre : les automatismes (AUTO, mix auto, enchaînement du tableau,
-    /// visuels qui changent seuls) ne tournent que sur la machine arrivée la première.
+    /// visuels qui changent seuls) ne tournent que sur la machine qui pilote.
     pub(super) fn net_follower(&self) -> bool {
         let Some(net) = &self.net.net else { return false };
-        let me = (net.since(), net.id());
-        net.peers().iter().any(|p| (p.since, p.id) < me)
+        match self.net.pilot {
+            Some(id) => id != net.id(),
+            // Toutes en miroir : les automatismes restent sur la plus ancienne.
+            None => {
+                let me = (net.since(), net.id());
+                net.peers().iter().any(|p| (p.since, p.id) < me)
+            }
+        }
+    }
+
+    /// Cette machine envoie aux LEDs et en DMX par le réseau : elle travaille seule (pas de
+    /// synchronisation), ou c'est elle qui pilote. Deux machines qui envoient aux mêmes
+    /// contrôleurs les font scintiller.
+    pub(super) fn net_sends(&self) -> bool {
+        if !self.net.settings.enabled {
+            return true;
+        }
+        let Some(net) = &self.net.net else { return false };
+        self.net.pilot == Some(net.id()) && net::now_ms().saturating_sub(net.since()) >= ARRIVAL_MS
+    }
+
+    /// Synchronisation active et cette machine ne pilote pas : le nom de celle qui pilote
+    /// (vide : aucune, toutes sont en miroir ; ou cette machine vient d'arriver).
+    pub(super) fn net_mirror_of(&self) -> Option<&str> {
+        if self.net_sends() {
+            return None;
+        }
+        let me = self.net.net.as_ref().map(Net::id);
+        Some(if self.net.pilot.is_some() && self.net.pilot != me { self.net.pilot_name.as_str() } else { "" })
+    }
+
+    /// Cette machine vient d'arriver et attend d'avoir trouvé les autres avant d'envoyer.
+    pub(super) fn net_arriving(&self) -> bool {
+        self.net.net.as_ref().is_some_and(|n| self.net.pilot == Some(n.id()) && net::now_ms().saturating_sub(n.since()) < ARRIVAL_MS)
+    }
+
+    /// Change le rôle de cette machine. Pilote : son choix est daté, et l'emporte sur les
+    /// pilotes choisis avant ; ceux-là repassent en automatique en l'apprenant.
+    pub(super) fn net_set_role(&mut self, role: net::Role) {
+        let claim_seen = self.net.claim_seen;
+        let s = &mut self.net.settings;
+        s.claim = if role == net::Role::Pilot { net::now_ms().max(claim_seen + 1).max(s.claim + 1) } else { 0 };
+        s.role = role;
+        // Les autres l'apprennent tout de suite.
+        self.net.last_live = None;
+    }
+
+    /// Désigne le pilote parmi les machines de la salle, et fait suivre ses envois aux miroirs.
+    fn net_roles_tick(&mut self, ctx: &egui::Context) {
+        let Some(n) = &self.net.net else { return };
+        let (me, since) = (n.id(), n.since());
+        let peers = n.peers();
+        self.net.roles.retain(|id, _| peers.iter().any(|p| p.id == *id));
+        // Un autre pilote choisi après celui-ci : cette machine lui laisse la place.
+        let mine = (self.net.settings.claim, me);
+        if self.net.settings.role == net::Role::Pilot
+            && let Some(p) = peers.iter().find(|p| self.net.roles.get(&p.id).is_some_and(|r| r.0 == net::Role::Pilot && (r.1, p.id) > mine))
+        {
+            self.net.settings.role = net::Role::Auto;
+            self.net.settings.claim = 0;
+            self.net.last_live = None;
+            self.net.notice = Some((format!("Réseau : {} pilote, cette machine devient miroir", p.name), Instant::now()));
+        }
+        // Une machine qui ne s'est pas encore annoncée compte en automatique.
+        let mut seats = vec![net::Seat { id: me, since, role: self.net.settings.role, claim: self.net.settings.claim }];
+        seats.extend(peers.iter().map(|p| {
+            let (role, claim) = self.net.roles.get(&p.id).map_or((net::Role::Auto, 0), |r| (r.0, r.1));
+            net::Seat { id: p.id, since: p.since, role, claim }
+        }));
+        let pilot = net::pilot_of(&seats);
+        if pilot != self.net.pilot {
+            self.net.pilot = pilot;
+            self.net.pilot_name = peers.iter().find(|p| Some(p.id) == pilot).map(|p| p.name.clone()).unwrap_or_default();
+            self.net.last_live = None;
+            // Le nouveau pilote envoie dès l'image suivante.
+            ctx.request_repaint();
+        }
+        // Miroir : les envois en direct sont ceux du pilote, pour continuer sans coupure si
+        // cette machine prend sa place. (Une interface DMX en USB reste l'affaire de sa machine.)
+        if let Some(Some(sends)) = pilot.filter(|id| *id != me).and_then(|id| self.net.roles.get(&id)).map(|r| r.2) {
+            self.led.live = sends[0];
+            if self.project.leds.dmx_out.protocol != crate::dmx::Protocol::EnttecPro {
+                self.led.dmx_live = sends[1];
+            }
+        }
     }
 
     /// Projet de référence : chemins des médias de référence, sans les écrans des sorties.
@@ -150,6 +253,8 @@ impl OzApp {
             match e {
                 net::Event::Up { id, since, name } => {
                     self.net.notice = Some((format!("Réseau : {name} est liée"), Instant::now()));
+                    // Elle apprend tout de suite le rôle de cette machine.
+                    self.net.last_live = None;
                     let me = self.net.net.as_ref().map_or((0, 0), |n| (n.since(), n.id()));
                     // Arrivée dans une salle déjà active : on reprend le projet de la plus ancienne.
                     if (since, id) < me {
@@ -181,6 +286,13 @@ impl OzApp {
             }
         }
 
+        if test_take_due(self.clock()) {
+            self.net_set_role(net::Role::Pilot);
+        }
+        self.net_roles_tick(ctx);
+        // Une machine miroir, fenêtre cachée, ne redessine plus rien d'elle-même : on la tient
+        // éveillée, pour qu'elle annonce son état et prenne le relais si le pilote s'en va.
+        ctx.request_repaint_after(std::time::Duration::from_secs_f32(LIVE_SECS));
         if self.net.last_live.is_none_or(|t| t.elapsed().as_secs_f32() >= LIVE_SECS) {
             self.net.last_live = Some(now);
             let live = self.net_local_live();
@@ -247,6 +359,9 @@ impl OzApp {
                         }).collect(),
                         flags: self.net.flags_sig,
                         flags_ver: self.net.flags_ver,
+                        role: self.net.settings.role,
+                        claim: self.net.settings.claim,
+                        sends: Some([self.led.live, self.led.dmx_live]),
                     };
                     n.send_to(from, &Msg::Live(live));
                 }
@@ -380,7 +495,14 @@ impl OzApp {
             self.net.flags_sig = flags;
             self.net.flags_ver = self.net.tick();
         }
-        Live { layers, flags, flags_ver: self.net.flags_ver }
+        Live {
+            layers,
+            flags,
+            flags_ver: self.net.flags_ver,
+            role: self.net.settings.role,
+            claim: self.net.settings.claim,
+            sends: Some([self.led.live, self.led.dmx_live]),
+        }
     }
 
     fn net_apply_live(&mut self, ctx: &egui::Context, from: u64, live: Live) {
@@ -388,6 +510,9 @@ impl OzApp {
         if adopt {
             self.net.adopt_live = None;
         }
+        // Son rôle compte dès son premier message, projet repris ou non.
+        self.net.roles.insert(from, (live.role, live.claim, live.sends));
+        self.net.claim_seen = self.net.claim_seen.max(live.claim);
         if !self.net.joined {
             return;
         }
@@ -451,11 +576,15 @@ impl OzApp {
     /// Bouton « Réseau » de la barre du haut.
     pub(super) fn net_widget(&mut self, ui: &mut egui::Ui) {
         let peers = self.net.net.as_ref().map(Net::peers).unwrap_or_default();
+        let me = self.net.net.as_ref().map(Net::id);
+        let piloting = self.net.pilot.is_some() && self.net.pilot == me;
         let label = match &self.net.net {
-            Some(_) if peers.is_empty() => with_icon(ic::WIFI_HIGH, "Réseau · seul"),
-            Some(_) => with_icon(ic::WIFI_HIGH, &format!("Réseau · {}", peers.len() + 1)),
+            Some(_) if peers.is_empty() && self.net.settings.role != net::Role::Mirror => with_icon(ic::WIFI_HIGH, "Réseau · seul"),
+            Some(_) if peers.is_empty() => with_icon(ic::WIFI_HIGH, "Réseau · seul · miroir"),
+            Some(_) => with_icon(ic::WIFI_HIGH, &format!("Réseau · {} · {}", peers.len() + 1, if piloting { "pilote" } else { "miroir" })),
             None => with_icon(ic::WIFI_HIGH, "Réseau"),
         };
+        let mut new_role = None;
         let resp = ui.menu_button(label, |ui| {
             ui.set_min_width(340.0);
             ui.label(egui::RichText::new("Plusieurs OZ Mapping ensemble").strong());
@@ -490,22 +619,50 @@ impl OzApp {
             if peers.is_empty() {
                 ui.label(egui::RichText::new(format!("Recherche des autres machines de la salle « {} »…", self.net.settings.room)).color(WARN));
             }
-            let me = (n.since(), n.id());
             for p in &peers {
-                let lead = peers.iter().all(|q| (q.since, q.id) >= (p.since, p.id)) && (p.since, p.id) < me;
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(ic::CIRCLE).color(ACCENT));
                     ui.label(&p.name);
                     ui.label(egui::RichText::new(p.addr.ip().to_string()).small().color(TEXT_WEAK));
-                    if lead {
-                        ui.label(egui::RichText::new("référence").small().color(TEXT_WEAK))
-                            .on_hover_text("Arrivée la première : les automatismes (AUTO, mix auto, enchaînement) tournent sur elle");
+                    if self.net.pilot == Some(p.id) {
+                        ui.label(egui::RichText::new("pilote").small().strong().color(ACCENT))
+                            .on_hover_text("Elle seule envoie aux LEDs et en DMX par le réseau ; les automatismes (AUTO, mix auto, enchaînement) tournent sur elle");
+                    } else {
+                        ui.label(egui::RichText::new("miroir").small().color(TEXT_WEAK));
                     }
                 });
             }
-            if !peers.is_empty() && !self.net_follower() {
-                ui.label(egui::RichText::new("Cette machine est la référence : les automatismes tournent ici.").small().color(TEXT_WEAK));
-            }
+            ui.separator();
+            ui.label(egui::RichText::new("Qui pilote").strong());
+            ui.label(
+                egui::RichText::new(
+                    "Une seule machine pilote : elle envoie aux LEDs (WLED, PixLite) et en DMX par le réseau, et fait tourner les automatismes. Les autres sont ses miroirs : elles n'envoient rien (deux machines qui envoient en même temps font scintiller l'installation).",
+                )
+                .small()
+                .color(TEXT_WEAK),
+            );
+            ui.horizontal(|ui| {
+                ui.label("Cette machine");
+                for r in net::Role::ALL {
+                    let hover = match r {
+                        net::Role::Auto => "Pilote s'il n'y a pas de pilote choisi dans la salle (la machine arrivée la première), miroir sinon",
+                        net::Role::Pilot => "Cette machine pilote ; un pilote choisi sur une autre machine repasse en automatique, donc miroir",
+                        net::Role::Mirror => "N'envoie jamais rien, même si le pilote s'en va",
+                    };
+                    if ui.selectable_label(self.net.settings.role == r, r.name()).on_hover_text(hover).clicked() && self.net.settings.role != r {
+                        new_role = Some(r);
+                    }
+                }
+            });
+            let (said, color) = if piloting {
+                ("Cette machine pilote.".to_owned(), ACCENT)
+            } else if let Some(p) = peers.iter().find(|p| self.net.pilot == Some(p.id)) {
+                (format!("« {} » pilote : cette machine est son miroir.", p.name), TEXT)
+            } else {
+                ("Aucune machine ne pilote : rien n'est envoyé aux LEDs ni en DMX par le réseau.".to_owned(), WARN)
+            };
+            ui.label(egui::RichText::new(said).small().color(color));
+            ui.separator();
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.net.manual_input).hint_text("192.168.1.20").desired_width(150.0));
                 if ui.button("Se lier").on_hover_text("Si les machines ne se trouvent pas seules (réseau qui bloque la diffusion)").clicked() {
@@ -531,7 +688,7 @@ impl OzApp {
             ui.separator();
             ui.label(
                 egui::RichText::new(
-                    "Chaque machine garde son écran de sortie, son contrôleur MIDI et ses envois aux WLED, en DMX et aux lasers : activez ces envois sur une seule machine.",
+                    "Chaque machine garde son écran de sortie, son contrôleur MIDI, son interface DMX en USB et ses lasers (à armer sur une seule machine).",
                 )
                 .small()
                 .color(TEXT_WEAK),
@@ -539,6 +696,9 @@ impl OzApp {
         });
         if self.net.net.is_some() {
             resp.response.highlight();
+        }
+        if let Some(r) = new_role {
+            self.net_set_role(r);
         }
     }
 }

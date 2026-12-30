@@ -94,6 +94,7 @@ pub(super) struct LedRuntime {
     /// Glisser-déposer en cours dans une liste (0 : bandeaux, 1 : groupes), rangs glissés.
     list_drag: Option<(u8, Vec<usize>)>,
     /// Groupe de bandeaux (id) dont l'onglet Effets règle l'effet (aucun : l'effet général).
+    /// (OZ_LEDS_GROUP=id : ce groupe dès le lancement, pour les essais de l'interface.)
     fx_target: Option<u32>,
     /// Ranger les éléments LED par nom à la fin de l'image (bouton, ou renommage avec le tri auto).
     sort_req: bool,
@@ -121,7 +122,16 @@ pub(super) struct LedRuntime {
     dmx_sender: crate::dmx::Sender,
     pub(super) bursts: HashMap<u32, f64>,
     dmx_last: f64,
-    serial_ports: Vec<String>,
+    /// Ports série de cette machine (relus de temps en temps), pour trouver l'interface DMX USB.
+    dmx_ports: Vec<crate::dmx::PortInfo>,
+    dmx_ports_at: f64,
+    /// « Détecter » : recherche des boîtiers Art-Net en cours, et ce que la détection a donné.
+    dmx_probe: Arc<Mutex<crate::lednet::Probe>>,
+    dmx_detecting: bool,
+    dmx_detected: Option<(bool, String)>,
+    /// OZ_DMX_DETECT=1 : lance « Détecter » au démarrage et écrit le résultat (essais).
+    test_dmx: bool,
+    test_dmx_report: bool,
     /// Couleur dominante de la vidéo de chaque sortie, lissée.
     video_avg: HashMap<usize, [f32; 3]>,
     camera: Option<Orbit>,
@@ -239,7 +249,7 @@ impl Default for LedRuntime {
             marquee: None,
             anchor: None,
             list_drag: None,
-            fx_target: None,
+            fx_target: std::env::var("OZ_LEDS_GROUP").ok().and_then(|v| v.parse().ok()),
             sort_req: false,
             import: None,
             import_req: false,
@@ -256,7 +266,13 @@ impl Default for LedRuntime {
             dmx_sender: crate::dmx::Sender::default(),
             bursts: HashMap::new(),
             dmx_last: 0.0,
-            serial_ports: Vec::new(),
+            dmx_ports: Vec::new(),
+            dmx_ports_at: f64::NEG_INFINITY,
+            dmx_probe: Arc::default(),
+            dmx_detecting: false,
+            dmx_detected: None,
+            test_dmx: std::env::var_os("OZ_DMX_DETECT").is_some(),
+            test_dmx_report: false,
             video_avg: HashMap::new(),
             camera: None,
             cam_goal: None,
@@ -469,6 +485,18 @@ impl OzApp {
             self.led.test_pix_report = false;
             println!("{report}");
         }
+        if std::mem::take(&mut self.led.test_dmx) {
+            self.dmx_detect();
+            self.led.test_dmx_report = true;
+        }
+        if self.led.test_dmx_report {
+            self.dmx_detect_done();
+            if let Some((ok, said)) = &self.led.dmx_detected {
+                self.led.test_dmx_report = false;
+                let out = &self.project.leds.dmx_out;
+                println!("DMX : {} · {said} · sortie : {}, boîtier « {}", if *ok { "trouvé" } else { "rien" }, out.protocol.name(), out.host);
+            }
+        }
         if let Some(mode) = self.led.test_read.take() {
             self.led.test_import = mode == "import";
             for c in self.project.leds.controllers.iter().filter(|c| !c.is_pixlite() && !c.host.trim().is_empty()) {
@@ -480,7 +508,9 @@ impl OzApp {
         // Passage du direct à la simulation : l'installation garde l'ambiance qu'elle jouait
         // (copie de l'installation à cet instant), sans coupure, pendant qu'on modifie la scène.
         // Le direct rétabli envoie la scène modifiée.
-        if self.led.live {
+        // Plusieurs machines en réseau : seule celle qui pilote envoie (les miroirs, rien).
+        let may_send = self.net_sends();
+        if self.led.live || !may_send {
             self.led.held = None;
         } else if self.led.was_live && !self.project.leds.fixtures.is_empty() {
             let setup = self.project.leds.clone();
@@ -569,7 +599,9 @@ impl OzApp {
 
         // DMX : envoi à sa cadence, rafales terminées retirées.
         self.led.bursts.retain(|_, until| *until > now);
-        if self.led.dmx_live && !self.project.leds.dmx.is_empty() {
+        // Une interface USB appartient à sa machine ; le DMX par le réseau ne part que du pilote.
+        let dmx_usb = self.project.leds.dmx_out.protocol == crate::dmx::Protocol::EnttecPro;
+        if self.led.dmx_live && (dmx_usb || may_send) && !self.project.leds.dmx.is_empty() {
             ctx.request_repaint();
             let fps = f64::from(self.project.leds.dmx_out.fps.max(1));
             if now - self.led.dmx_last >= 1.0 / fps {
@@ -581,7 +613,7 @@ impl OzApp {
         if !self.led.bursts.is_empty() {
             ctx.request_repaint();
         }
-        let sending = (self.led.live || flash.is_some()) && !self.project.leds.fixtures.is_empty();
+        let sending = may_send && (self.led.live || flash.is_some()) && !self.project.leds.fixtures.is_empty();
         if !sending && held_colors.is_none() {
             return;
         }
@@ -688,7 +720,10 @@ impl OzApp {
                     return;
                 }
                 ui.separator();
-                let state = if self.led.live {
+                let state = if let Some(pilot) = self.net_mirror_of() {
+                    let who = if pilot.is_empty() { "aucune machine ne pilote".to_owned() } else { format!("« {pilot} » pilote") };
+                    egui::RichText::new(with_icon(ic::EYE, &format!("{n} LEDs · miroir · {who}"))).color(WARN)
+                } else if self.led.live {
                     egui::RichText::new(with_icon(ic::WIFI_HIGH, &format!("{n} LEDs · envoi aux contrôleurs"))).color(ACCENT)
                 } else if self.led.held.is_some() {
                     egui::RichText::new(format!("{n} LEDs · simulation · l'installation garde son ambiance")).color(WARN)
@@ -2802,13 +2837,79 @@ impl OzApp {
         self.apply_sort_req();
     }
 
+    /// Boîtiers DMX parmi les appareils Art-Net trouvés : ceux qui ne sont pas déjà des
+    /// contrôleurs LED du projet (un WLED ou un PixLite répond aussi à l'appel Art-Net).
+    fn dmx_nodes(&self) -> Vec<crate::lednet::Node> {
+        let leds: Vec<std::net::Ipv4Addr> = self.project.leds.controllers.iter().filter_map(|c| crate::lednet::host_ip(&c.host)).collect();
+        let p = self.led.dmx_probe.lock().unwrap();
+        p.found.as_ref().map_or(Vec::new(), |f| f.nodes.iter().filter(|n| n.kind == crate::lednet::Kind::ArtNet && !leds.contains(&n.ip)).cloned().collect())
+    }
+
+    /// « Détecter » : l'interface USB de cette machine d'abord, sinon les boîtiers Art-Net du réseau.
+    fn dmx_detect(&mut self) {
+        use crate::dmx::Protocol;
+        self.led.dmx_ports = crate::dmx::ports();
+        self.led.dmx_ports_at = self.clock();
+        if let Some(p) = crate::dmx::detect(&self.led.dmx_ports) {
+            let out = &mut self.project.leds.dmx_out;
+            out.protocol = Protocol::EnttecPro;
+            out.serial.clear();
+            self.led.dmx_detected = Some((true, format!("Interface USB trouvée sur cette machine : {}.", p.label())));
+            return;
+        }
+        let mut p = self.led.dmx_probe.lock().unwrap();
+        if !p.running {
+            p.running = true;
+            p.found = None;
+            let into = self.led.dmx_probe.clone();
+            std::thread::spawn(move || crate::lednet::probe(Vec::new(), &into));
+        }
+        self.led.dmx_detecting = true;
+        self.led.dmx_detected = None;
+    }
+
+    /// Fin de la recherche des boîtiers Art-Net lancée par « Détecter ».
+    fn dmx_detect_done(&mut self) {
+        use crate::dmx::Protocol;
+        if !self.led.dmx_detecting || self.led.dmx_probe.lock().unwrap().running {
+            return;
+        }
+        self.led.dmx_detecting = false;
+        let nodes = self.dmx_nodes();
+        self.led.dmx_detected = Some(match nodes.as_slice() {
+            [] => (
+                false,
+                "Aucune interface DMX USB sur cette machine, aucun boîtier Art-Net sur le réseau. Un boîtier sACN ne se détecte pas : choisissez « sACN » et saisissez son adresse (vide : tout le réseau).".to_owned(),
+            ),
+            [n] => {
+                let out = &mut self.project.leds.dmx_out;
+                out.protocol = Protocol::ArtNet;
+                out.host = n.ip.to_string();
+                (true, format!("Boîtier Art-Net trouvé : {} ({}).", n.title(), n.ip))
+            }
+            more => (true, format!("{} boîtiers Art-Net trouvés : choisissez le vôtre.", more.len())),
+        });
+    }
+
     /// Sortie DMX (onglet Contrôleurs).
     fn dmx_output_ui(&mut self, ui: &mut egui::Ui) {
         use crate::dmx::Protocol;
         theme::section(ui, ic::LIGHTNING, "Sortie DMX");
-        let out = &mut self.project.leds.dmx_out;
+        self.dmx_detect_done();
+        // Ports série relus toutes les trois secondes tant que la fiche est affichée (interface
+        // branchée ou débranchée entre-temps).
+        let now = self.clock();
+        if self.project.leds.dmx_out.protocol == Protocol::EnttecPro && now - self.led.dmx_ports_at > 3.0 {
+            self.led.dmx_ports = crate::dmx::ports();
+            self.led.dmx_ports_at = now;
+        }
+        let nodes = self.dmx_nodes();
+        let mirror = self.net_mirror_of().map(str::to_owned);
+        let mut detect = false;
+        let mut take = false;
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let out = &mut self.project.leds.dmx_out;
             ui.horizontal(|ui| {
                 ui.label("Protocole");
                 egui::ComboBox::from_id_salt("dmx_proto").selected_text(out.protocol.name()).width(180.0).show_ui(ui, |ui| {
@@ -2816,7 +2917,16 @@ impl OzApp {
                         ui.selectable_value(&mut out.protocol, p, p.name());
                     }
                 });
+                let busy = self.led.dmx_detecting;
+                let text = if busy { "Recherche…" } else { "Détecter" };
+                detect = ui
+                    .add_enabled(!busy, egui::Button::new(with_icon(ic::MAGNIFYING_GLASS, text)))
+                    .on_hover_text("Cherche l'interface DMX USB branchée sur cette machine, sinon les boîtiers Art-Net du réseau, et règle la sortie")
+                    .clicked();
             });
+            if let Some((ok, said)) = &self.led.dmx_detected {
+                ui.label(egui::RichText::new(said).small().color(if *ok { ACCENT } else { WARN }));
+            }
             match out.protocol {
                 Protocol::ArtNet | Protocol::Sacn => {
                     ui.horizontal(|ui| {
@@ -2824,41 +2934,88 @@ impl OzApp {
                         ui.add(egui::TextEdit::singleline(&mut out.host).hint_text("vide : tout le réseau").desired_width(150.0))
                             .on_hover_text("Adresse IP du boîtier Art-Net / sACN (ou du laser s'il le reçoit directement). Vide : diffusion Art-Net, ou multicast sACN.");
                     });
+                    if out.protocol == Protocol::ArtNet {
+                        for n in &nodes {
+                            ui.horizontal(|ui| {
+                                let ip = n.ip.to_string();
+                                let used = out.host.trim() == ip;
+                                ui.label(egui::RichText::new(ic::CIRCLE).color(if used { ACCENT } else { TEXT_WEAK }));
+                                ui.label(egui::RichText::new(format!("{} · {ip}", n.title())).small());
+                                if !used && ui.small_button("Utiliser").clicked() {
+                                    out.host = ip;
+                                }
+                            });
+                        }
+                    }
                 }
                 Protocol::EnttecPro => {
+                    let found = crate::dmx::detect(&self.led.dmx_ports).cloned();
                     ui.horizontal(|ui| {
                         ui.label("Port");
-                        let ports = &mut self.led.serial_ports;
-                        let shown = if out.serial.is_empty() { "Choisir…".to_owned() } else { out.serial.clone() };
-                        let r = egui::ComboBox::from_id_salt("dmx_serial").selected_text(shown).width(200.0).show_ui(ui, |ui| {
-                            for p in ports.iter() {
-                                ui.selectable_value(&mut out.serial, p.clone(), p);
+                        let shown = if !out.serial.is_empty() {
+                            out.serial.clone()
+                        } else {
+                            match &found {
+                                Some(p) => format!("Automatique : {}", p.label()),
+                                None => "Automatique".to_owned(),
+                            }
+                        };
+                        egui::ComboBox::from_id_salt("dmx_serial").selected_text(shown).width(250.0).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut out.serial, String::new(), "Automatique")
+                                .on_hover_text("L'interface est trouvée toute seule, sur chaque machine : le nom du port change d'un ordinateur à l'autre");
+                            for p in &self.led.dmx_ports {
+                                ui.selectable_value(&mut out.serial, p.name.clone(), p.label());
                             }
                         });
-                        if r.response.clicked() || ports.is_empty() {
-                            *ports = crate::dmx::serial_ports();
-                        }
                     });
+                    if out.serial.is_empty() && found.is_none() {
+                        ui.label(
+                            egui::RichText::new("Aucune interface DMX USB sur cette machine. Branchée sur une autre machine du réseau, c'est celle-là qui envoie : activez-y l'envoi DMX.")
+                                .small()
+                                .color(WARN),
+                        );
+                    }
                 }
             }
             fit_slider(ui, "Images/s", egui::Slider::new(&mut out.fps, 10..=44));
-            let live = self.led.dmx_live;
-            let text = if live { with_icon(ic::WIFI_HIGH, "ENVOI DMX : ACTIF") } else { with_icon(ic::CUBE, "DMX : simulation seulement") };
-            let mut b = egui::Button::new(egui::RichText::new(text).strong().color(if live { BG } else { TEXT_WEAK }))
-                .min_size(Vec2::new(ui.available_width(), 30.0));
-            if live {
-                b = b.fill(ACCENT);
-            }
-            if ui.add(b).clicked() {
-                self.led.dmx_live = !live;
-            }
-            if live {
-                let (msg, color) = match self.led.dmx_sender.status.lock().unwrap().clone() {
-                    Some(Ok(t)) if t.elapsed().as_secs_f32() < 1.0 => ("envoi en cours".to_owned(), ACCENT),
-                    Some(Err(e)) => (e, theme::DANGER),
-                    _ => ("en attente…".to_owned(), TEXT_WEAK),
+            // DMX par le réseau : seule la machine qui pilote envoie. Une interface USB reste
+            // l'affaire de la machine où elle est branchée.
+            if let Some(pilot) = mirror.as_deref().filter(|_| out.protocol != Protocol::EnttecPro) {
+                let on = self.led.dmx_live;
+                let text = if pilot.is_empty() {
+                    "MIROIR · aucune machine ne pilote".to_owned()
+                } else if on {
+                    format!("MIROIR · « {pilot} » envoie le DMX")
+                } else {
+                    format!("MIROIR · « {pilot} » pilote (DMX coupé)")
                 };
-                ui.label(egui::RichText::new(msg).small().color(color));
+                ui.label(egui::RichText::new(with_icon(ic::EYE, &text)).strong().color(WARN));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("Cette machine n'envoie rien par le réseau.").small().color(TEXT_WEAK));
+                    take = ui
+                        .small_button(with_icon(ic::WIFI_HIGH, "Piloter d'ici"))
+                        .on_hover_text("Cette machine envoie aux LEDs et en DMX à la place du pilote, qui devient miroir. (Bouton Réseau : le rôle de chaque machine.)")
+                        .clicked();
+                });
+            } else {
+                let live = self.led.dmx_live;
+                let text = if live { with_icon(ic::WIFI_HIGH, "ENVOI DMX : ACTIF") } else { with_icon(ic::CUBE, "DMX : simulation seulement") };
+                let mut b = egui::Button::new(egui::RichText::new(text).strong().color(if live { BG } else { TEXT_WEAK }))
+                    .min_size(Vec2::new(ui.available_width(), 30.0));
+                if live {
+                    b = b.fill(ACCENT);
+                }
+                if ui.add(b).clicked() {
+                    self.led.dmx_live = !live;
+                }
+                if live {
+                    let (msg, color) = match self.led.dmx_sender.status.lock().unwrap().clone() {
+                        Some(Ok(t)) if t.elapsed().as_secs_f32() < 1.0 => ("envoi en cours".to_owned(), ACCENT),
+                        Some(Err(e)) => (e, theme::DANGER),
+                        _ => ("en attente…".to_owned(), TEXT_WEAK),
+                    };
+                    ui.label(egui::RichText::new(msg).small().color(color));
+                }
             }
             ui.label(
                 egui::RichText::new("Laserworld : par l'entrée DMX du laser (leur réseau ShowNET est réservé à leur logiciel). Il faut un boîtier Art-Net / sACN ou une interface Enttec DMX USB Pro.")
@@ -2866,6 +3023,15 @@ impl OzApp {
                     .color(TEXT_WEAK),
             );
         });
+        if detect {
+            self.dmx_detect();
+        }
+        if take {
+            self.net_set_role(crate::net::Role::Pilot);
+        }
+        if self.led.dmx_detecting {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+        }
     }
 
     /// Mode dessin du tracé libre (clics : points ; Entrée ou double-clic : terminer).
@@ -3457,8 +3623,51 @@ impl OzApp {
         self.import_confirm(ui.ctx());
     }
 
+    /// Sur une machine miroir, à la place d'un interrupteur d'envoi : qui envoie, et le bouton
+    /// pour piloter d'ici. `what` : « aux LEDs », « le DMX » ; `on` : le pilote envoie.
+    fn mirror_banner(&mut self, ui: &mut egui::Ui, pilot: &str, what: &str, on: bool) {
+        let arriving = self.net_arriving();
+        let text = if arriving {
+            "ARRIVÉE SUR LE RÉSEAU · recherche des autres machines…".to_owned()
+        } else if pilot.is_empty() {
+            "MIROIR · aucune machine ne pilote".to_owned()
+        } else if on {
+            format!("MIROIR · « {pilot} » envoie {what}")
+        } else {
+            format!("MIROIR · « {pilot} » pilote (envoi coupé)")
+        };
+        egui::Frame::new().fill(theme::CARD).corner_radius(6.0).inner_margin(egui::Margin::symmetric(10, 7)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(egui::RichText::new(with_icon(ic::EYE, &text)).size(14.0).strong().color(WARN));
+            if arriving {
+                return;
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new("Cette machine n'envoie rien : deux machines qui envoient en même temps font scintiller l'installation.")
+                        .small()
+                        .color(TEXT_WEAK),
+                );
+                let hover = if pilot.is_empty() {
+                    "Cette machine envoie aux LEDs et en DMX. (Bouton Réseau : le rôle de chaque machine.)".to_owned()
+                } else {
+                    format!("Cette machine envoie aux LEDs et en DMX à la place de « {pilot} », qui devient miroir. (Bouton Réseau : le rôle de chaque machine.)")
+                };
+                if ui.small_button(with_icon(ic::WIFI_HIGH, "Piloter d'ici")).on_hover_text(hover).clicked() {
+                    self.net_set_role(crate::net::Role::Pilot);
+                }
+            });
+        });
+    }
+
     /// Gros interrupteur de l'envoi en direct aux WLED.
     fn live_toggle(&mut self, ui: &mut egui::Ui) {
+        if let Some(pilot) = self.net_mirror_of().map(str::to_owned) {
+            let on = self.led.live;
+            self.mirror_banner(ui, &pilot, "aux LEDs", on);
+            ui.add_space(6.0);
+            return;
+        }
         let live = self.led.live;
         let held = !live && self.led.held.is_some();
         let (text, color) = if live {
