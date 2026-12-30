@@ -720,7 +720,9 @@ impl OzApp {
                     return;
                 }
                 ui.separator();
-                let state = if let Some(pilot) = self.net_mirror_of() {
+                let state = if self.net_arriving() {
+                    egui::RichText::new(format!("{n} LEDs · arrivée sur le réseau…")).color(TEXT_WEAK)
+                } else if let Some(pilot) = self.net_mirror_of() {
                     let who = if pilot.is_empty() { "aucune machine ne pilote".to_owned() } else { format!("« {pilot} » pilote") };
                     egui::RichText::new(with_icon(ic::EYE, &format!("{n} LEDs · miroir · {who}"))).color(WARN)
                 } else if self.led.live {
@@ -2906,7 +2908,6 @@ impl OzApp {
         let nodes = self.dmx_nodes();
         let mirror = self.net_mirror_of().map(str::to_owned);
         let mut detect = false;
-        let mut take = false;
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             let out = &mut self.project.leds.dmx_out;
@@ -2980,23 +2981,10 @@ impl OzApp {
             fit_slider(ui, "Images/s", egui::Slider::new(&mut out.fps, 10..=44));
             // DMX par le réseau : seule la machine qui pilote envoie. Une interface USB reste
             // l'affaire de la machine où elle est branchée.
-            if let Some(pilot) = mirror.as_deref().filter(|_| out.protocol != Protocol::EnttecPro) {
+            let usb = out.protocol == Protocol::EnttecPro;
+            if let Some(pilot) = mirror.as_deref().filter(|_| !usb) {
                 let on = self.led.dmx_live;
-                let text = if pilot.is_empty() {
-                    "MIROIR · aucune machine ne pilote".to_owned()
-                } else if on {
-                    format!("MIROIR · « {pilot} » envoie le DMX")
-                } else {
-                    format!("MIROIR · « {pilot} » pilote (DMX coupé)")
-                };
-                ui.label(egui::RichText::new(with_icon(ic::EYE, &text)).strong().color(WARN));
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new("Cette machine n'envoie rien par le réseau.").small().color(TEXT_WEAK));
-                    take = ui
-                        .small_button(with_icon(ic::WIFI_HIGH, "Piloter d'ici"))
-                        .on_hover_text("Cette machine envoie aux LEDs et en DMX à la place du pilote, qui devient miroir. (Bouton Réseau : le rôle de chaque machine.)")
-                        .clicked();
-                });
+                self.mirror_banner(ui, pilot, "le DMX", on);
             } else {
                 let live = self.led.dmx_live;
                 let text = if live { with_icon(ic::WIFI_HIGH, "ENVOI DMX : ACTIF") } else { with_icon(ic::CUBE, "DMX : simulation seulement") };
@@ -3025,9 +3013,6 @@ impl OzApp {
         });
         if detect {
             self.dmx_detect();
-        }
-        if take {
-            self.net_set_role(crate::net::Role::Pilot);
         }
         if self.led.dmx_detecting {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
